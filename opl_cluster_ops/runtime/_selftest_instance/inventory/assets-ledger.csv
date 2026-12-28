@@ -1,0 +1,9 @@
+AssetID,UnifiedName,Rack_U,Category,StorageGroup,DeviceName,Hostname,Model,SN,OOB_208_IP,BMC_Status,Biz_207_IP,VIPs,OS,CPU_Threads,RAM_GiB,GPU,Local_Storage,NIC_Speed,Primary_Role,Access_Status,HW_Health,Notes
+DEMO-A01,ctrl-01,R-01/U38-39,控制平面,-,Control 01,ctrl-01,Generic 1U,DEMO-SN-0001,198.51.100.10,OK,192.0.2.10,192.0.2.10,Ubuntu 24.04,32,128,-,2x1TB NVMe,25G,Controller,SSH+BMC,OK,Synthetic controller
+DEMO-A02,edge-01,R-01/U36-37,门户登录,-,Edge 01,edge-01,Generic 1U,DEMO-SN-0002,198.51.100.11,OK,192.0.2.11,-,Ubuntu 24.04,32,128,-,2x1TB NVMe,25G,OOD Gateway,SSH+BMC,OK,Synthetic login node
+DEMO-A03,gpu-node-01,R-01/U30-33,AI GPU计算,-,GPU 01,gpu-node-01,Generic 4U GPU,DEMO-SN-0003,198.51.100.12,OK,192.0.2.12,-,Ubuntu 24.04,128,1024,8x A100-80G,4x3.84TB NVMe,25G,Slurm GPU,SSH+BMC,OK,Synthetic GPU worker 1
+DEMO-A04,gpu-node-02,R-01/U26-29,AI GPU计算,-,GPU 02,gpu-node-02,Generic 4U GPU,DEMO-SN-0004,198.51.100.13,OK,192.0.2.13,-,Ubuntu 24.04,128,512,8x RTX3090-24G,4x3.84TB NVMe,25G,Slurm GPU,SSH+BMC,OK,Synthetic GPU worker 2
+DEMO-A05,cpu-node-01,R-01/U22-23,CPU计算,-,CPU 01,cpu-node-01,Generic 2U,DEMO-SN-0005,198.51.100.14,OK,192.0.2.14,-,Ubuntu 24.04,96,768,-,2x3.84TB NVMe,25G,Slurm CPU,SSH+BMC,OK,Synthetic CPU worker
+DEMO-A06,stor-01,R-01/U16-19,并行与归档存储,pool1p+archive-z01,Storage 01,stor-01,Generic 4U Storage,DEMO-SN-0006,198.51.100.15,OK,192.0.2.15,-,Ubuntu 24.04,64,512,-,24x16TB HDD + 4xNVMe,25G,Storage,SSH+BMC,OK,Synthetic storage server
+DEMO-SW1,sw-core-01,R-01/U42,网络交换机,-,Core Switch 01,sw-core-01,Generic-48Y8C-25G,DEMO-SN-SW01,192.0.2.253,-,192.0.2.253,-,NOS,-,-,-,-,25G/100G,Core Switch,SSH,OK,Synthetic core switch
+DEMO-SW2,sw-access-01,R-01/U41,网络交换机,-,OOB Switch 01,sw-access-01,Generic-48G-OOB,DEMO-SN-SW02,198.51.100.254,-,198.51.100.254,-,NOS,-,-,-,-,1G/10G,OOB Switch,SSH,OK,Synthetic OOB switch

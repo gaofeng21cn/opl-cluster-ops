@@ -1,0 +1,562 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2026-12-28",
+  "defaultMode": "racks",
+  "upstreamTitle": "Campus Core Uplink",
+  "upstreamSub": "10G Dual-Homed Gateway",
+  "upstreamEdgeLabel": "edge-01",
+  "interSwitchLabel": "2x 100G Trunk",
+  "accessStackTitle": "Synthetic Demo Rack Topology",
+  "accessStackSub": "25G Fabric + 1G Management",
+  "labels": {
+    "statRacks": "Racks",
+    "statDevices": "Nodes",
+    "statFibers": "Links",
+    "statOnline": "Online",
+    "statBonds": "Bonds",
+    "statTraffic": "Throughput",
+    "modeRacks": "Rack Elevation",
+    "modeWiring": "Fabric Wiring",
+    "scale42u": "42U",
+    "scaleCompact": "Compact",
+    "archTitle": "Network Architecture",
+    "ledgerTitle": "Hardware Ledger",
+    "searchPlaceholder": "Filter nodes or ports..."
+  },
+  "planes": [
+    {
+      "id": "fabric25g",
+      "label": "25G Compute & Storage Fabric"
+    },
+    {
+      "id": "mgmt1g",
+      "label": "1G Out-of-Band Management"
+    }
+  ],
+  "racks": [
+    {
+      "id": "R-01",
+      "name": "Rack R-01",
+      "role": "Unified Compute & Storage",
+      "totalU": 42
+    }
+  ],
+  "switches": [
+    {
+      "id": "sw-core-01",
+      "name": "Core 25G Switch 01",
+      "shortName": "sw-core-01",
+      "rackId": "R-01",
+      "uStart": 42,
+      "uEnd": 42,
+      "uLabel": "U42",
+      "ip": "192.0.2.253",
+      "chassisMac": "02:00:00:00:00:f1",
+      "plane": "fabric25g",
+      "supportedPlanes": [
+        "fabric25g"
+      ],
+      "model": "Generic-48Y8C-25G",
+      "role": "core",
+      "tier": "core",
+      "driver": "inop",
+      "shortCap": "48x25G + 8x100G",
+      "capacityLabel": "4.0 Tbps",
+      "badge": "Core 25G",
+      "badgeTone": "ok",
+      "statusNote": "Synthetic 25G Spine",
+      "uplinks": [
+        {
+          "ports": "HundredGigE1/0/49",
+          "peer": "sw-access-01",
+          "bandwidthGbps": 100,
+          "mode": "trunk",
+          "bottleneck": false,
+          "note": "Inter-switch trunk"
+        }
+      ],
+      "portPanels": [
+        {
+          "label": "25G SFP28",
+          "dualRowOddEven": true,
+          "ports": [
+            "TwentyFiveGigE1/0/1",
+            "TwentyFiveGigE1/0/2",
+            "TwentyFiveGigE1/0/3",
+            "TwentyFiveGigE1/0/4",
+            "TwentyFiveGigE1/0/5",
+            "TwentyFiveGigE1/0/6",
+            "TwentyFiveGigE1/0/7",
+            "TwentyFiveGigE1/0/8"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sw-access-01",
+      "name": "Access 1G OOB Switch 01",
+      "shortName": "sw-access-01",
+      "rackId": "R-01",
+      "uStart": 41,
+      "uEnd": 41,
+      "uLabel": "U41",
+      "ip": "198.51.100.254",
+      "chassisMac": "02:00:00:00:00:f2",
+      "plane": "mgmt1g",
+      "supportedPlanes": [
+        "mgmt1g"
+      ],
+      "model": "Generic-48G-OOB",
+      "role": "access",
+      "tier": "access",
+      "driver": "comware",
+      "shortCap": "48x1G + 4x10G",
+      "capacityLabel": "176 Gbps",
+      "badge": "OOB 1G",
+      "badgeTone": "info",
+      "statusNote": "Synthetic OOB Management",
+      "uplinks": [
+        {
+          "ports": "Ten-GigabitEthernet1/0/49",
+          "peer": "sw-core-01",
+          "bandwidthGbps": 10,
+          "mode": "trunk",
+          "bottleneck": false,
+          "note": "Management uplink"
+        }
+      ],
+      "portPanels": [
+        {
+          "label": "1G RJ45",
+          "dualRowOddEven": true,
+          "ports": [
+            "GigabitEthernet1/0/1",
+            "GigabitEthernet1/0/2",
+            "GigabitEthernet1/0/3",
+            "GigabitEthernet1/0/4",
+            "GigabitEthernet1/0/5",
+            "GigabitEthernet1/0/6",
+            "GigabitEthernet1/0/7",
+            "GigabitEthernet1/0/8"
+          ]
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "ctrl",
+      "title": "Control & Login",
+      "shortTitle": "Control",
+      "primarySwitch": "sw-core-01",
+      "uplinkBadge": "25G",
+      "portsHint": "1/0/1..2"
+    },
+    {
+      "id": "gpu",
+      "title": "GPU Compute Pool",
+      "shortTitle": "GPU",
+      "primarySwitch": "sw-core-01",
+      "uplinkBadge": "25G",
+      "portsHint": "1/0/3..4"
+    },
+    {
+      "id": "cpu",
+      "title": "CPU Compute Pool",
+      "shortTitle": "CPU",
+      "primarySwitch": "sw-core-01",
+      "uplinkBadge": "25G",
+      "portsHint": "1/0/5"
+    },
+    {
+      "id": "stor",
+      "title": "Storage Pool",
+      "shortTitle": "Storage",
+      "primarySwitch": "sw-core-01",
+      "uplinkBadge": "25G",
+      "portsHint": "1/0/6"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "ctrl-01",
+      "name": "Control Plane 01",
+      "group": "ctrl",
+      "tier": "core",
+      "rackId": "R-01",
+      "uStart": 38,
+      "uEnd": 39,
+      "uLabel": "U38-U39",
+      "role": "Cluster Controller",
+      "model": "Generic 1U Server",
+      "spec": "32C / 128 GiB",
+      "ip": "192.0.2.10",
+      "vips": [
+        "192.0.2.10"
+      ],
+      "oobIp": "198.51.100.10",
+      "oobSwitchId": "sw-access-01",
+      "links": [
+        {
+          "ifName": "bond0",
+          "plane": "fabric25g",
+          "planeLabel": "25G Fabric",
+          "mode": "802.3ad",
+          "mtu": 9000,
+          "bandwidthGbps": 25,
+          "ip": "192.0.2.10",
+          "switchId": "sw-core-01",
+          "agg": "BAGG1",
+          "switchPortsSummary": "TwentyFiveGigE1/0/1",
+          "verifiedBy": "lldp",
+          "cables": [
+            {
+              "switchId": "sw-core-01",
+              "port": "TwentyFiveGigE1/0/1",
+              "ifName": "eno1",
+              "media": "SFP28-SR"
+            }
+          ]
+        },
+        {
+          "ifName": "oob0",
+          "plane": "mgmt1g",
+          "planeLabel": "1G OOB",
+          "mode": "access",
+          "mtu": 1500,
+          "bandwidthGbps": 1,
+          "ip": "198.51.100.10",
+          "switchId": "sw-access-01",
+          "agg": "",
+          "switchPortsSummary": "GigabitEthernet1/0/1",
+          "verifiedBy": "mac-table",
+          "cables": [
+            {
+              "switchId": "sw-access-01",
+              "port": "GigabitEthernet1/0/1",
+              "ifName": "bmc0",
+              "media": "Cat6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "edge-01",
+      "name": "Edge Login 01",
+      "group": "ctrl",
+      "tier": "edge",
+      "rackId": "R-01",
+      "uStart": 36,
+      "uEnd": 37,
+      "uLabel": "U36-U37",
+      "role": "OOD & Login Gateway",
+      "model": "Generic 1U Server",
+      "spec": "32C / 128 GiB",
+      "ip": "192.0.2.11",
+      "vips": [],
+      "oobIp": "198.51.100.11",
+      "oobSwitchId": "sw-access-01",
+      "links": [
+        {
+          "ifName": "bond0",
+          "plane": "fabric25g",
+          "planeLabel": "25G Fabric",
+          "mode": "802.3ad",
+          "mtu": 9000,
+          "bandwidthGbps": 25,
+          "ip": "192.0.2.11",
+          "switchId": "sw-core-01",
+          "agg": "BAGG2",
+          "switchPortsSummary": "TwentyFiveGigE1/0/2",
+          "verifiedBy": "lldp",
+          "cables": [
+            {
+              "switchId": "sw-core-01",
+              "port": "TwentyFiveGigE1/0/2",
+              "ifName": "eno1",
+              "media": "SFP28-SR"
+            }
+          ]
+        },
+        {
+          "ifName": "oob0",
+          "plane": "mgmt1g",
+          "planeLabel": "1G OOB",
+          "mode": "access",
+          "mtu": 1500,
+          "bandwidthGbps": 1,
+          "ip": "198.51.100.11",
+          "switchId": "sw-access-01",
+          "agg": "",
+          "switchPortsSummary": "GigabitEthernet1/0/2",
+          "verifiedBy": "mac-table",
+          "cables": [
+            {
+              "switchId": "sw-access-01",
+              "port": "GigabitEthernet1/0/2",
+              "ifName": "bmc0",
+              "media": "Cat6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gpu-node-01",
+      "name": "GPU Compute 01",
+      "group": "gpu",
+      "tier": "compute",
+      "rackId": "R-01",
+      "uStart": 30,
+      "uEnd": 33,
+      "uLabel": "U30-U33",
+      "role": "8x GPU Worker",
+      "model": "Generic 4U GPU Server",
+      "spec": "128C / 1024 GiB / 8x GPU",
+      "ip": "192.0.2.12",
+      "vips": [],
+      "oobIp": "198.51.100.12",
+      "oobSwitchId": "sw-access-01",
+      "links": [
+        {
+          "ifName": "bond0",
+          "plane": "fabric25g",
+          "planeLabel": "25G Fabric",
+          "mode": "802.3ad",
+          "mtu": 9000,
+          "bandwidthGbps": 25,
+          "ip": "192.0.2.12",
+          "switchId": "sw-core-01",
+          "agg": "BAGG3",
+          "switchPortsSummary": "TwentyFiveGigE1/0/3",
+          "verifiedBy": "lldp",
+          "cables": [
+            {
+              "switchId": "sw-core-01",
+              "port": "TwentyFiveGigE1/0/3",
+              "ifName": "eno1",
+              "media": "SFP28-SR"
+            }
+          ]
+        },
+        {
+          "ifName": "oob0",
+          "plane": "mgmt1g",
+          "planeLabel": "1G OOB",
+          "mode": "access",
+          "mtu": 1500,
+          "bandwidthGbps": 1,
+          "ip": "198.51.100.12",
+          "switchId": "sw-access-01",
+          "agg": "",
+          "switchPortsSummary": "GigabitEthernet1/0/3",
+          "verifiedBy": "mac-table",
+          "cables": [
+            {
+              "switchId": "sw-access-01",
+              "port": "GigabitEthernet1/0/3",
+              "ifName": "bmc0",
+              "media": "Cat6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gpu-node-02",
+      "name": "GPU Compute 02",
+      "group": "gpu",
+      "tier": "compute",
+      "rackId": "R-01",
+      "uStart": 26,
+      "uEnd": 29,
+      "uLabel": "U26-U29",
+      "role": "8x GPU Worker",
+      "model": "Generic 4U GPU Server",
+      "spec": "128C / 512 GiB / 8x GPU",
+      "ip": "192.0.2.13",
+      "vips": [],
+      "oobIp": "198.51.100.13",
+      "oobSwitchId": "sw-access-01",
+      "links": [
+        {
+          "ifName": "bond0",
+          "plane": "fabric25g",
+          "planeLabel": "25G Fabric",
+          "mode": "802.3ad",
+          "mtu": 9000,
+          "bandwidthGbps": 25,
+          "ip": "192.0.2.13",
+          "switchId": "sw-core-01",
+          "agg": "BAGG4",
+          "switchPortsSummary": "TwentyFiveGigE1/0/4",
+          "verifiedBy": "lldp",
+          "cables": [
+            {
+              "switchId": "sw-core-01",
+              "port": "TwentyFiveGigE1/0/4",
+              "ifName": "eno1",
+              "media": "SFP28-SR"
+            }
+          ]
+        },
+        {
+          "ifName": "oob0",
+          "plane": "mgmt1g",
+          "planeLabel": "1G OOB",
+          "mode": "access",
+          "mtu": 1500,
+          "bandwidthGbps": 1,
+          "ip": "198.51.100.13",
+          "switchId": "sw-access-01",
+          "agg": "",
+          "switchPortsSummary": "GigabitEthernet1/0/4",
+          "verifiedBy": "mac-table",
+          "cables": [
+            {
+              "switchId": "sw-access-01",
+              "port": "GigabitEthernet1/0/4",
+              "ifName": "bmc0",
+              "media": "Cat6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cpu-node-01",
+      "name": "CPU Compute 01",
+      "group": "cpu",
+      "tier": "compute",
+      "rackId": "R-01",
+      "uStart": 22,
+      "uEnd": 23,
+      "uLabel": "U22-U23",
+      "role": "High-Memory CPU Worker",
+      "model": "Generic 2U Server",
+      "spec": "96C / 768 GiB",
+      "ip": "192.0.2.14",
+      "vips": [],
+      "oobIp": "198.51.100.14",
+      "oobSwitchId": "sw-access-01",
+      "links": [
+        {
+          "ifName": "bond0",
+          "plane": "fabric25g",
+          "planeLabel": "25G Fabric",
+          "mode": "802.3ad",
+          "mtu": 9000,
+          "bandwidthGbps": 25,
+          "ip": "192.0.2.14",
+          "switchId": "sw-core-01",
+          "agg": "BAGG5",
+          "switchPortsSummary": "TwentyFiveGigE1/0/5",
+          "verifiedBy": "lldp",
+          "cables": [
+            {
+              "switchId": "sw-core-01",
+              "port": "TwentyFiveGigE1/0/5",
+              "ifName": "eno1",
+              "media": "SFP28-SR"
+            }
+          ]
+        },
+        {
+          "ifName": "oob0",
+          "plane": "mgmt1g",
+          "planeLabel": "1G OOB",
+          "mode": "access",
+          "mtu": 1500,
+          "bandwidthGbps": 1,
+          "ip": "198.51.100.14",
+          "switchId": "sw-access-01",
+          "agg": "",
+          "switchPortsSummary": "GigabitEthernet1/0/5",
+          "verifiedBy": "mac-table",
+          "cables": [
+            {
+              "switchId": "sw-access-01",
+              "port": "GigabitEthernet1/0/5",
+              "ifName": "bmc0",
+              "media": "Cat6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "stor-01",
+      "name": "Storage Server 01",
+      "group": "stor",
+      "tier": "storage",
+      "rackId": "R-01",
+      "uStart": 16,
+      "uEnd": 19,
+      "uLabel": "U16-U19",
+      "role": "Parallel & ZFS Storage",
+      "model": "Generic 4U Storage Server",
+      "spec": "64C / 512 GiB / 24x NVMe-HDD",
+      "ip": "192.0.2.15",
+      "vips": [],
+      "oobIp": "198.51.100.15",
+      "oobSwitchId": "sw-access-01",
+      "links": [
+        {
+          "ifName": "bond0",
+          "plane": "fabric25g",
+          "planeLabel": "25G Fabric",
+          "mode": "802.3ad",
+          "mtu": 9000,
+          "bandwidthGbps": 25,
+          "ip": "192.0.2.15",
+          "switchId": "sw-core-01",
+          "agg": "BAGG6",
+          "switchPortsSummary": "TwentyFiveGigE1/0/6",
+          "verifiedBy": "lldp",
+          "cables": [
+            {
+              "switchId": "sw-core-01",
+              "port": "TwentyFiveGigE1/0/6",
+              "ifName": "eno1",
+              "media": "SFP28-SR"
+            }
+          ]
+        },
+        {
+          "ifName": "oob0",
+          "plane": "mgmt1g",
+          "planeLabel": "1G OOB",
+          "mode": "access",
+          "mtu": 1500,
+          "bandwidthGbps": 1,
+          "ip": "198.51.100.15",
+          "switchId": "sw-access-01",
+          "agg": "",
+          "switchPortsSummary": "GigabitEthernet1/0/6",
+          "verifiedBy": "mac-table",
+          "cables": [
+            {
+              "switchId": "sw-access-01",
+              "port": "GigabitEthernet1/0/6",
+              "ifName": "bmc0",
+              "media": "Cat6"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "telemetry": {
+    "nodeLabel": "instance",
+    "deviceLabel": "device",
+    "bondLabel": "master",
+    "nodeUpQuery": "up",
+    "linkRxBpsQuery": "rate(node_network_receive_bytes_total[5m]) * 8",
+    "linkTxBpsQuery": "rate(node_network_transmit_bytes_total[5m]) * 8",
+    "bondActiveQuery": "node_bonding_active",
+    "bondTotalQuery": "node_bonding_slaves",
+    "bmcReachableQuery": "opl_bmc_reachable",
+    "bmcHealthQuery": "opl_bmc_health_status"
+  }
+}

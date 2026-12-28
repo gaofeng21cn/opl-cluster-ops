@@ -1,0 +1,409 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/compute-snapshot.v2.schema.json",
+  "title": "OPL Compute Snapshot Contract v2",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "collectedAt",
+    "collectorHost",
+    "derivedState",
+    "domains",
+    "scheduler",
+    "hardwareGroups",
+    "nodes",
+    "storageVolumes",
+    "userResources"
+  ],
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "cloudCost"
+        ]
+      },
+      {
+        "required": [
+          "pveHosts"
+        ]
+      },
+      {
+        "required": [
+          "nodeSlurm"
+        ]
+      },
+      {
+        "required": [
+          "slurm"
+        ]
+      },
+      {
+        "required": [
+          "localNodes"
+        ]
+      },
+      {
+        "required": [
+          "wan"
+        ]
+      },
+      {
+        "required": [
+          "sites"
+        ]
+      },
+      {
+        "required": [
+          "backups"
+        ]
+      }
+    ]
+  },
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "collectedAt": {
+      "type": "string",
+      "minLength": 10
+    },
+    "collectorHost": {
+      "type": "string",
+      "minLength": 1
+    },
+    "clusterName": {
+      "type": "string"
+    },
+    "derivedState": {
+      "type": "string",
+      "enum": [
+        "operational",
+        "degraded",
+        "outage"
+      ]
+    },
+    "domains": {
+      "type": "object",
+      "required": [
+        "compute",
+        "scheduler",
+        "storage"
+      ],
+      "properties": {
+        "compute": {
+          "$ref": "#/$defs/domainStatus"
+        },
+        "scheduler": {
+          "$ref": "#/$defs/domainStatus"
+        },
+        "storage": {
+          "$ref": "#/$defs/domainStatus"
+        }
+      }
+    },
+    "scheduler": {
+      "type": "object",
+      "required": [
+        "kind",
+        "ok",
+        "state",
+        "summary",
+        "partitions",
+        "nodes"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "slurm",
+            "none"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "operational",
+            "degraded",
+            "outage"
+          ]
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "totalNodes",
+            "onlineNodes",
+            "allocCores",
+            "idleCores",
+            "totalCores",
+            "runningJobs",
+            "pendingJobs",
+            "preemptibleJobs",
+            "userThrottledJobs"
+          ]
+        },
+        "partitions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "isDefault",
+              "isSubsetOf",
+              "nodeIds",
+              "totalNodes",
+              "onlineNodes",
+              "allocCores",
+              "idleCores",
+              "downCores",
+              "totalCores",
+              "allocGpus",
+              "idleGpus",
+              "totalGpus",
+              "runningJobs",
+              "pendingJobs"
+            ]
+          }
+        },
+        "nodes": {
+          "type": "object"
+        }
+      }
+    },
+    "hardwareGroups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "nodeIds",
+          "totalNodes",
+          "onlineNodes",
+          "totalCores",
+          "usedCores",
+          "totalMemGib",
+          "usedMemGib",
+          "totalGpus",
+          "activeGpus",
+          "holdGpus",
+          "serviceGpus",
+          "freeGpus"
+        ]
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/computeNode"
+      }
+    },
+    "storageVolumes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/storageVolume"
+      }
+    },
+    "userResources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/userResource"
+      }
+    }
+  },
+  "$defs": {
+    "domainStatus": {
+      "type": "object",
+      "required": [
+        "status",
+        "collectedAt",
+        "staleAfterSec",
+        "error"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "stale",
+            "degraded",
+            "unavailable"
+          ]
+        },
+        "collectedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "staleAfterSec": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "error": {
+          "type": "string"
+        },
+        "ageSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "gpuOwnerDetail": {
+      "type": "object",
+      "required": [
+        "userId",
+        "displayName",
+        "vramMib",
+        "source"
+      ],
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "vramMib": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "jobId": {
+          "type": "string"
+        },
+        "serviceName": {
+          "type": "string"
+        }
+      }
+    },
+    "gpuSlot": {
+      "type": "object",
+      "not": {
+        "required": [
+          "owners"
+        ]
+      },
+      "required": [
+        "index",
+        "name",
+        "state",
+        "utilPct",
+        "memUsedMib",
+        "memTotalMib",
+        "ownerDetails"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "free",
+            "active",
+            "hold",
+            "service",
+            "reserved",
+            "offline"
+          ]
+        },
+        "utilPct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "memUsedMib": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "memTotalMib": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ownerDetails": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gpuOwnerDetail"
+          }
+        }
+      }
+    },
+    "computeNode": {
+      "type": "object",
+      "required": [
+        "nodeId",
+        "hostName",
+        "displayName",
+        "hardwareGroup",
+        "roleLabel",
+        "nodeMode",
+        "ok",
+        "state",
+        "cpuUtilPct1m",
+        "cpuCores",
+        "memoryUsedGib",
+        "memoryTotalGib",
+        "memoryPct",
+        "scheduler",
+        "gpus"
+      ],
+      "properties": {
+        "gpus": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gpuSlot"
+          }
+        }
+      }
+    },
+    "storageVolume": {
+      "type": "object",
+      "required": [
+        "id",
+        "mount",
+        "shortTitle",
+        "fullTitle",
+        "capacityLabel",
+        "healthTag",
+        "poolRole",
+        "usedGib",
+        "totalGib",
+        "usedPct"
+      ]
+    },
+    "userResource": {
+      "type": "object",
+      "required": [
+        "userId",
+        "account",
+        "displayName",
+        "cpuCoresUsed",
+        "memUsedGib",
+        "gpuCards",
+        "gpuVramGib",
+        "procCount",
+        "activeHosts",
+        "hostUsage"
+      ]
+    }
+  }
+}

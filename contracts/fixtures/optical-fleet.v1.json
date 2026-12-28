@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "generationEpoch": 1,
+  "collectedAt": "2026-12-28T01:35:00Z",
+  "collectorHost": "ctrl-01.cluster.example.test",
+  "cadence": {
+    "interval": "weekly",
+    "scheduleLabel": "Weekly Monday DOM Patrol",
+    "notifyMode": "on_action_or_delta"
+  },
+  "summary": {
+    "switchesTotal": 1,
+    "switchesDirectCount": 1,
+    "switchesPeerMirrorCount": 0,
+    "linksTotal": 2,
+    "actionNowCount": 0,
+    "cleanOrReplaceCount": 0,
+    "watchCount": 0,
+    "healthyCount": 2,
+    "aocExemptCount": 1,
+    "unacknowledgedActionCount": 0,
+    "deltaCount": 0,
+    "byMedia": {
+      "optical": 1,
+      "aoc": 1,
+      "dac": 0,
+      "pending": 0
+    }
+  },
+  "actionQueue": [],
+  "switches": [
+    {
+      "id": "sw-core-01",
+      "name": "Core 25G/100G Switch",
+      "rackId": "R1",
+      "uLabel": "U42",
+      "coverageMode": "direct",
+      "scanOk": true,
+      "worstVerdict": "healthy",
+      "counts": {
+        "total": 2,
+        "actionNow": 0,
+        "cleanOrReplace": 0,
+        "watch": 0,
+        "healthy": 2,
+        "spareModules": 0
+      },
+      "ports": [
+        {
+          "id": "sw-core-01:TwentyFiveGigE1/0/1",
+          "port": "TwentyFiveGigE1/0/1",
+          "canonicalPort": "1/0/1",
+          "mediaKind": "OPTICAL",
+          "rxDbm": -1.8,
+          "txDbm": -1.2,
+          "verdict": "healthy",
+          "verdictLabel": "Healthy"
+        },
+        {
+          "id": "sw-core-01:HundredGigE1/0/49",
+          "port": "HundredGigE1/0/49",
+          "canonicalPort": "1/0/49",
+          "mediaKind": "AOC",
+          "rxDbm": -0.9,
+          "txDbm": -40.0,
+          "txExemption": "100G_AOC_NO_TX_MPD",
+          "verdict": "healthy",
+          "verdictLabel": "Healthy"
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "id": "cpu-node-01:ens1f0",
+      "nodeId": "cpu-node-01",
+      "nic": "ens1f0",
+      "switchId": "sw-core-01",
+      "switchPort": "TwentyFiveGigE1/0/1",
+      "mediaKind": "OPTICAL",
+      "speedGbps": 25,
+      "hostRxDbm": -1.6,
+      "switchRxDbm": -1.8,
+      "verdict": "healthy",
+      "verdictLabel": "Healthy"
+    },
+    {
+      "id": "gpu-node-01:ens2f0",
+      "nodeId": "gpu-node-01",
+      "nic": "ens2f0",
+      "switchId": "sw-core-01",
+      "switchPort": "HundredGigE1/0/49",
+      "mediaKind": "AOC",
+      "speedGbps": 100,
+      "hostRxDbm": -0.8,
+      "switchRxDbm": -0.9,
+      "txExemption": "100G_AOC_NO_TX_MPD",
+      "verdict": "healthy",
+      "verdictLabel": "Healthy"
+    }
+  ]
+}

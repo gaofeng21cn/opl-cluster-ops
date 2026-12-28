@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 1,
+  "controller": {
+    "archiveHosts": [
+      "stor-01"
+    ],
+    "extraStatusHosts": [
+      "edge-01"
+    ],
+    "poolHosts": [
+      "stor-01"
+    ],
+    "portalHost": "edge-01",
+    "portalIndexService": "opl-archive-portal.service",
+    "unitPrefix": "opl-archive-job-",
+    "jobScriptPrefix": "/var/lib/opl-archive/jobs/job-",
+    "remoteArchiveBin": "/usr/local/bin/opl-archive.py",
+    "archiveLogDir": "/var/log/opl-archive",
+    "maxPoolCapPct": 85,
+    "zfsPoolCandidates": [
+      "archive_z01"
+    ],
+    "degradedPoolsBlacklist": {
+      "stor-01": [
+        "archive_z99"
+      ]
+    },
+    "hostMap": {
+      "stor-01": {
+        "ip": "192.0.2.15",
+        "user": "opsadmin",
+        "legacy_ssh": false,
+        "sudo": true
+      },
+      "edge-01": {
+        "ip": "192.0.2.11",
+        "user": "opsadmin",
+        "legacy_ssh": false,
+        "sudo": true
+      },
+      "cpu-node-01": {
+        "ip": "192.0.2.14",
+        "user": "opsadmin",
+        "legacy_ssh": false,
+        "sudo": true
+      }
+    },
+    "categories": [
+      "raw",
+      "pre-reinstall",
+      "software-vault",
+      "former-users",
+      "abuse-reclaimed",
+      "paper"
+    ],
+    "categoryPoolPolicy": {
+      "raw": {
+        "stor-01": [
+          "archive_z01"
+        ]
+      },
+      "pre-reinstall": {
+        "stor-01": [
+          "archive_z01"
+        ]
+      },
+      "software-vault": {
+        "stor-01": [
+          "archive_z01"
+        ]
+      },
+      "former-users": {
+        "stor-01": [
+          "archive_z01"
+        ]
+      },
+      "abuse-reclaimed": {
+        "stor-01": [
+          "archive_z01"
+        ]
+      },
+      "paper": {
+        "stor-01": [
+          "archive_z01"
+        ]
+      }
+    }
+  },
+  "portal": {
+    "defaultDbPath": "/var/lib/opl-archive-portal/catalog.sqlite",
+    "defaultCatalogJsonPath": "/var/lib/opl-archive-portal/catalog.json",
+    "defaultPort": 8088,
+    "bundleCacheMax": 64,
+    "warmActiveMemberPools": [
+      "pool1p",
+      "pool2p"
+    ],
+    "coldArchiveMemberPools": [
+      "archive-z01"
+    ],
+    "quickFilters": [
+      {
+        "label": "Genomics / Omics",
+        "query": "omics"
+      },
+      {
+        "label": "Imaging",
+        "query": "imaging"
+      },
+      {
+        "label": "AI Models",
+        "query": "models"
+      },
+      {
+        "label": "Benchmarks",
+        "query": "benchmark"
+      }
+    ],
+    "virtualPools": {
+      "multi-pool": {
+        "shortTitle": "Multi-Pool",
+        "searchAliases": [
+          "multi"
+        ]
+      },
+      "archive-only": {
+        "shortTitle": "Cold-Archive",
+        "searchAliases": [
+          "cold"
+        ]
+      }
+    }
+  },
+  "smallfileRemediation": {
+    "modeADefaultGid": 2000,
+    "maxRecentDays": 14.0,
+    "timeoutSec": 7200,
+    "poolMountRoot": "/pool",
+    "purgeDirName": ".purging",
+    "defaultWorkers": 4,
+    "defaultProcs": 4,
+    "defaultScratchDir": "/scratch/remediate",
+    "defaultStateDb": "/var/lib/opl-cluster-ops/smallfile-remediate.sqlite",
+    "defaultLogJsonl": "/var/lib/opl-cluster-ops/smallfile-remediate.jsonl",
+    "readmeTitleSuffix": "OPL Archive Notice"
+  },
+  "archiveView": {
+    "fscacheNodes": [
+      "gpu-node-01",
+      "gpu-node-02",
+      "cpu-node-01"
+    ],
+    "zfsServerIps": [
+      "192.0.2.15"
+    ],
+    "targetNodes": [
+      {
+        "id": "edge-01",
+        "ip": "192.0.2.11",
+        "user": "opsadmin",
+        "legacy_ssh": false
+      },
+      {
+        "id": "gpu-node-01",
+        "ip": "192.0.2.12",
+        "user": "opsadmin",
+        "legacy_ssh": false
+      },
+      {
+        "id": "gpu-node-02",
+        "ip": "192.0.2.13",
+        "user": "opsadmin",
+        "legacy_ssh": false
+      },
+      {
+        "id": "cpu-node-01",
+        "ip": "192.0.2.14",
+        "user": "opsadmin",
+        "legacy_ssh": false
+      }
+    ],
+    "mounts": [
+      [
+        "192.0.2.15:/pool/archive-z01",
+        "/pool/archive-z01",
+        "nfs"
+      ]
+    ],
+    "categories": [
+      "raw",
+      "paper",
+      "former-users",
+      "software-vault"
+    ],
+    "logicalLinks": [
+      [
+        "paper",
+        "demo-paper-2026",
+        "/pool/archive-z01/paper/demo-paper-2026"
+      ]
+    ]
+  }
+}

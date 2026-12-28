@@ -1,0 +1,6 @@
+---
+name: Code Server (VS Code)
+category: Interactive Apps
+subcategory: Compute
+role: batch_connect
+description: Synthetic Code Server (VS Code) session template for demo-cluster.

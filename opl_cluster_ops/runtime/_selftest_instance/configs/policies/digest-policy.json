@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "branding": {
+    "reportOrgPhrase": "Example Research Lab HPC Platform",
+    "piInternalGroupLabel": "Core Research Group",
+    "defaultPiLead": "PI Admin"
+  },
+  "paths": {
+    "reportDir": "/var/lib/opl-cluster-ops/reports",
+    "costLedgerSnapshot": "/var/lib/opl-cluster-ops/state/cost-ledger.json",
+    "fallbackCostLedgerSnapshot": "/var/lib/opl-cluster-ops/state/cost-ledger.prev.json",
+    "computeSnapshot": "/var/lib/opl-cluster-ops/state/compute-snapshot.json",
+    "fallbackComputeSnapshot": "/var/lib/opl-cluster-ops/state/compute-snapshot.prev.json",
+    "meteringDb": "/var/lib/opl-cluster-ops/state/metering.sqlite",
+    "smtpEnvFile": "/etc/opl-cluster-ops/secrets/smtp.env",
+    "llmEnvFile": "/etc/opl-cluster-ops/secrets/llm.env",
+    "aiAdviceDir": "/var/lib/opl-cluster-ops/state/ai-advice",
+    "weeklyPersonalOutDir": "/var/lib/opl-cluster-ops/reports/weekly-personal",
+    "monthlyPersonalOutDir": "/var/lib/opl-cluster-ops/reports/monthly-personal",
+    "rfilesRoots": {
+      "pool1p": "/pool/pool1p/rfiles",
+      "pool2p": "/pool/pool2p/rfiles"
+    },
+    "projectRoots": {
+      "pool1p": "/pool/pool1p/projects",
+      "pool2p": "/pool/pool2p/projects"
+    }
+  },
+  "precomputedAdvice": {
+    "weeklyMaxAgeDays": 4,
+    "monthlyMaxAgeDays": 10,
+    "skipStatuses": [
+      "draft",
+      "pending"
+    ]
+  },
+  "backgroundWorkloadExemptions": {
+    "opsBackgroundQos": [
+      "ops_bg"
+    ],
+    "excludedRoles": [
+      "ops_vendor"
+    ],
+    "notes": "Exempt low-priority background maintenance jobs from idle-waste attribution."
+  },
+  "ruleAdviceThresholds": {
+    "personal": {
+      "idleGpuWasteYuan": 50.0,
+      "oomJobs": 3,
+      "smallFilesCount": 100000,
+      "quotaUsedPct": 85.0,
+      "tokenYuan": 100.0,
+      "storageMonthlyYuan": 200.0
+    },
+    "team": {
+      "idleGpuWasteYuan": 150.0,
+      "smallFilesCount": 300000,
+      "tokenYuan": 300.0
+    },
+    "pi": {
+      "smallFilesCount": 500000,
+      "tokenYuan": 500.0
+    },
+    "weeklySummaryIdleWasteMinYuan": 30.0
+  },
+  "accountHealthThresholds": {
+    "failedLoginLockRisk": 5,
+    "expiringSoonDays": 14,
+    "dormantIdleDays": 60,
+    "sacctActiveLookbackDays": 30
+  },
+  "llmAdvice": {
+    "timeoutSec": 25.0,
+    "temperature": 0.2,
+    "maxTokens": 900,
+    "reasoningEffort": "low"
+  },
+  "driftPatrol": {
+    "hosts": [
+      "ctrl-01",
+      "edge-01",
+      "gpu-node-01",
+      "gpu-node-02",
+      "cpu-node-01",
+      "stor-01"
+    ],
+    "multiVipExpectedCounts": {
+      "dfs_pool1": 2,
+      "dfs_pool2": 2
+    }
+  }
+}

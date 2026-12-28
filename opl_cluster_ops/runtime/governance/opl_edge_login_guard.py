@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+"""edge-01 轻量版 Arbiter2 登录节点自动执法守护进程。
+
+部署路径：edge-01:/usr/local/sbin/opl-edge-login-guard（由 opl-edge-login-guard.timer 每 60s 触发）。
+设计边界：
+  1. 豁免 uid < 2000 及管理员账号（从 member-directory.json 动态读取 role/tier=="admin"，兜底 {2002, 2010}）。
+  2. 仅统计 user-<uid>.slice/memory.stat 的 `anon` 匿名内存（完全排除 SFTP/rsync 的 `file` 页缓存）。
+  3. 严格保护 systemd --user、OOD PUN 祖先进程树、sshd/sftp/rsync/scp/tmux/screen/vscode-server 等白名单进程。
+  4. 三段式状态机（normal <-> throttled）：
+     - 连续违规 >= 180s（累计 CPU >= 15min 或单计算树 RSS >= 6GiB 或 slice anon >= 6GiB 伴随非白名单大进程，
+       或容器计算运行 >= 180s 且 CPU>=120s/RSS>=1GiB）：动态降频 CPUQuota=100% + 邮件告警（24h 冷却）。
+     - 降频后持续违规 >= 600s，或快轨熔断（memory.pressure full avg60 >= 50 且 anon >= 4GiB 且有违规进程连续 >= 180s）：
+       精准终止违规计算进程树（SIGTERM -> 5s -> SIGKILL）并邮件通知（抄送 PI，内置 30m 防轰炸）。
+     - 连续 1800s 合规后自动恢复 CPUQuota=600%。
+  5. 原子写入 Prometheus textfile（/var/lib/node_exporter/textfile_collector/opl_edge_login_guard.prom）。
+"""
+
+from __future__ import annotations
+
+import os as _opl_os, sys as _opl_sys
+for _opl_d in (_opl_os.path.dirname(_opl_os.path.abspath(__file__)), _opl_os.path.dirname(_opl_os.path.dirname(_opl_os.path.abspath(__file__))), _opl_os.path.join(_opl_os.path.dirname(_opl_os.path.dirname(_opl_os.path.abspath(__file__))), 'telemetry'), _opl_os.path.dirname(_opl_os.path.dirname(_opl_os.path.dirname(_opl_os.path.abspath(__file__))))):
+    if _opl_os.path.isdir(_opl_d) and _opl_d not in _opl_sys.path:
+        _opl_sys.path.insert(0, _opl_d)
+
+import argparse
+import dataclasses
+import fcntl
+import json
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+for _cand_dir in (str(SCRIPT_DIR), "/srv/opl-cluster/scripts"):
+    if _cand_dir not in sys.path and os.path.isdir(_cand_dir):
+        sys.path.insert(0, _cand_dir)
+try:
+    import opl_cluster_config as _cfg_bus
+except Exception:  # pragma: no cover
+    _cfg_bus = None
+
+_CLUSTER_CFG = _cfg_bus.load_cluster_config() if _cfg_bus else {}
+_GOV_POL = (_cfg_bus.load_policy("governance", _CLUSTER_CFG) if _cfg_bus else {}).get("edgeLoginGuard") or {}
+_BRAND_CFG = _CLUSTER_CFG.get("brand") or {}
+_EDGE_CFG = _CLUSTER_CFG.get("edge") or {}
+
+GIB = 1024 * 1024 * 1024
+MIB = 1024 * 1024
+
+BRAND_SHORT = str(_BRAND_CFG.get("shortName") or "OplCluster").strip()
+PORTAL_BASE_URL = str(_BRAND_CFG.get("portalBaseUrl") or "https://hpc.example.test").strip()
+EDGE_HOST = str(_EDGE_CFG.get("host") or "edge-01").strip()
+_BRIDGE_PORT = int(_EDGE_CFG.get("alertBridgePort") or 8095)
+
+DEFAULT_STATE_DIR = str(_GOV_POL.get("stateDir") or "/var/lib/opl-cluster-edge-login-guard")
+DEFAULT_LOCK_FILE = str(_GOV_POL.get("lockFile") or "/run/opl-edge-login-guard.lock")
+DEFAULT_PROM_OUT = str(
+    _GOV_POL.get("promTextfileOut") or "/var/lib/node_exporter/textfile_collector/opl_edge_login_guard.prom"
+)
+DEFAULT_CGROUP_USER_DIR = "/sys/fs/cgroup/user.slice"
+DEFAULT_MEMBER_DIR = str(
+    _EDGE_CFG.get("alertBridgeMemberDirPath") or "/srv/monitoring/alert-bridge/member-directory.json"
+)
+DEFAULT_NOTIFY_URL = os.environ.get("OPL_EDGE_GUARD_NOTIFY_URL") or urllib.parse.urlunsplit(
+    ("http", f"127.0.0.1:{_BRIDGE_PORT}", "/notify-user", "", "")
+)
+
+DEFAULT_ADMIN_UIDS: Set[int] = set(
+    int(u)
+    for u in (
+        _GOV_POL.get("adminUids") or _GOV_POL.get("fallbackAdminUids") or []
+    )
+)
+
+# 阈值（与用户确认口径一致，支持 governance-policy.json 覆盖）
+CPU_TIME_THRESHOLD_SEC = int(_GOV_POL.get("cpuTimeThresholdSec") or 900)
+ACTIVE_PCPU_THRESHOLD = 5.0
+ACTIVE_RSS_BYTES = 512 * MIB
+PROC_TREE_RSS_THRESHOLD_BYTES = int(_GOV_POL.get("procTreeRssThresholdGib") or 6) * GIB
+SLICE_ANON_THRESHOLD_BYTES = int(_GOV_POL.get("sliceAnonThresholdGib") or 6) * GIB
+CONTAINER_MIN_ELAPSED_SEC = 180
+CONTAINER_CPU_THRESHOLD_SEC = 120
+CONTAINER_RSS_THRESHOLD_BYTES = 1 * GIB
+
+THROTTLE_DEBOUNCE_SEC = int(_GOV_POL.get("throttleDebounceSec") or 180)
+THROTTLE_TO_KILL_SEC = int(_GOV_POL.get("throttleToKillSec") or 600)
+PSI_FAST_THRESHOLD = 50.0
+PSI_FAST_ANON_BYTES = 4 * GIB
+PSI_FAST_DEBOUNCE_SEC = 180
+RECOVER_CLEAN_SEC = int(_GOV_POL.get("recoverCleanSec") or 1800)
+KILL_NOTIFY_COOLDOWN_SEC = 1800
+STUCK_SSHD_MIN_SEC = 45
+HISTORY_LIMIT = 200
+
+THROTTLE_CPU_QUOTA = str(_GOV_POL.get("throttleCpuQuota") or "100%")
+NORMAL_CPU_QUOTA = str(_GOV_POL.get("normalCpuQuota") or "600%")
+
+PROTECTED_COMMS: Set[str] = {
+    "systemd",
+    "(sd-pam)",
+    "sd-pam",
+    "dbus-daemon",
+    "pipewire",
+    "pulseaudio",
+    "sshd",
+    "sftp-server",
+    "rsync",
+    "scp",
+    "rclone",
+    "nc",
+    "ncat",
+    "socat",
+    "bash",
+    "zsh",
+    "sh",
+    "fish",
+    "dash",
+    "tmux",
+    "tmux: server",
+    "tmux: client",
+    "screen",
+    "mosh-server",
+    "vim",
+    "nvim",
+    "nano",
+    "less",
+    "more",
+    "git",
+    "ssh",
+    "squeue",
+    "sacct",
+    "sinfo",
+    "scontrol",
+    "sbatch",
+    "salloc",
+    "srun",
+    "opl-dev",
+    "opl-jobs",
+    "opl-files",
+    "opl-pack",
+    "opl-sqsh",
+    "opl-shell",
+    "opl-attach",
+    "tar",
+    "pigz",
+    "gzip",
+    "zstd",
+    "xz",
+    "mksquashfs",
+    "code-server",
+    "gpg-agent",
+    "ssh-agent",
+    "sleep",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "ls",
+    "stat",
+    "readlink",
+    "ps",
+    "top",
+    "htop",
+    "free",
+    "df",
+    "uptime",
+}
+
+IDE_SERVER_MARKERS: Tuple[str, ...] = (
+    ".vscode-server",
+    ".cursor-server",
+    ".antigravity-server",
+    ".windsurf-server",
+)
+
+OOD_MARKERS: Tuple[str, ...] = (
+    "/opt/ood/",
+    "nginx_stage",
+    "ondemand",
+    "Passenger",
+)
+
+ALLOWED_APPTAINER_SUBCMDS: Set[str] = {
+    "pull",
+    "inspect",
+    "verify",
+    "cache",
+    "version",
+    "help",
+    "sif",
+    "overlay",
+    "remote",
+    "registry",
+    "search",
+    "key",
+    "sign",
+    "oci",
+}
+
+CONTAINER_COMMS: Set[str] = {"apptainer", "singularity", "starter", "starter-suid"}
+USER_SLICE_RE = re.compile(r"^user-(\d+)\.slice$")
+CPUTIME_RE = re.compile(r"^(?:(\d+)-)?(\d+):(\d+):(\d+)$")
+PSI_AVG60_RE = re.compile(r"\bavg60=([0-9]+(?:\.[0-9]+)?)")
+STUCK_PRIV_RE = re.compile(r"^sshd:\s+([a-zA-Z0-9_.-]+)\s+\[priv\]")
+
+
+@dataclasses.dataclass
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+RunnerFn = Callable[[List[str], int], CmdResult]
+NotifyFn = Callable[[Dict[str, Any]], bool]
+
+
+def default_runner(cmd: List[str], timeout: int = 10) -> CmdResult:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return CmdResult(proc.returncode, proc.stdout or "", proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        return CmdResult(124, "", f"timeout after {timeout}s")
+    except OSError as exc:
+        return CmdResult(127, "", str(exc))
+
+
+def default_notify(payload: Dict[str, Any], notify_url: str = DEFAULT_NOTIFY_URL) -> bool:
+    try:
+        req = urllib.request.Request(
+            notify_url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        print(f"[WARN] notify-user failed (fail-open): {exc}", file=sys.stderr)
+        return False
+
+
+def parse_cputime_sec(raw: str) -> int:
+    text = (raw or "").strip()
+    m = CPUTIME_RE.match(text)
+    if not m:
+        return 0
+    days = int(m.group(1) or 0)
+    hours = int(m.group(2))
+    minutes = int(m.group(3))
+    seconds = int(m.group(4))
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def parse_memory_stat_anon(text: str) -> int:
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "anon":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+def parse_psi_full_avg60(text: str) -> float:
+    for line in (text or "").splitlines():
+        if line.startswith("full "):
+            m = PSI_AVG60_RE.search(line)
+            if m:
+                try:
+                    return float(m.group(1))
+                except ValueError:
+                    return 0.0
+    return 0.0
+
+
+def load_admin_uids(
+    member_dir_path: Path = Path(DEFAULT_MEMBER_DIR),
+    uid_lookup: Optional[Callable[[str], Optional[int]]] = None,
+) -> Set[int]:
+    admins: Set[int] = set(DEFAULT_ADMIN_UIDS)
+    if uid_lookup is None:
+        def uid_lookup(name: str) -> Optional[int]:
+            try:
+                return pwd.getpwnam(name).pw_uid
+            except KeyError:
+                return None
+    try:
+        if member_dir_path.is_file():
+            raw = json.loads(member_dir_path.read_text(encoding="utf-8"))
+            members = raw.get("members") if isinstance(raw, dict) and isinstance(raw.get("members"), dict) else raw
+            if isinstance(members, dict):
+                for uname, meta in members.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    role = str(meta.get("role") or "").strip().lower()
+                    tier = str(meta.get("tier") or "").strip().lower()
+                    if role == "admin" or tier == "admin":
+                        u = uid_lookup(str(uname).strip())
+                        if u is not None and u >= 2000:
+                            admins.add(int(u))
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"[WARN] failed to load admin list from {member_dir_path}: {exc}", file=sys.stderr)
+    return admins
+
+
+def resolve_username(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid-{uid}"
+
+
+def read_user_slices(cgroup_user_dir: Path = Path(DEFAULT_CGROUP_USER_DIR)) -> Dict[int, Dict[str, Any]]:
+    slices: Dict[int, Dict[str, Any]] = {}
+    if not cgroup_user_dir.is_dir():
+        return slices
+    for entry in sorted(cgroup_user_dir.iterdir()):
+        m = USER_SLICE_RE.match(entry.name)
+        if not m or not entry.is_dir():
+            continue
+        uid = int(m.group(1))
+        if uid < 2000:
+            continue
+        anon_bytes = 0
+        psi_full_avg60 = 0.0
+        mem_stat = entry / "memory.stat"
+        mem_psi = entry / "memory.pressure"
+        try:
+            if mem_stat.is_file():
+                anon_bytes = parse_memory_stat_anon(mem_stat.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+        try:
+            if mem_psi.is_file():
+                psi_full_avg60 = parse_psi_full_avg60(mem_psi.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+        slices[uid] = {"anon_bytes": anon_bytes, "psi_full_avg60": psi_full_avg60}
+    return slices
+
+
+def collect_procs() -> List[Dict[str, Any]]:
+    my_pid = os.getpid()
+    proc = subprocess.run(
+        ["ps", "-eo", "pid=,ppid=,uid=,etimes=,cputime=,pcpu=,rss=,comm=,args="],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    rows: List[Dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 8)
+        if len(parts) < 9:
+            continue
+        try:
+            pid = int(parts[0])
+            if pid == my_pid:
+                continue
+            rows.append({
+                "pid": pid,
+                "ppid": int(parts[1]),
+                "uid": int(parts[2]),
+                "etimes": int(parts[3]),
+                "cputime_sec": parse_cputime_sec(parts[4]),
+                "pcpu": float(parts[5]),
+                "rss_bytes": int(parts[6]) * 1024,
+                "comm": parts[7],
+                "args": parts[8],
+            })
+        except ValueError:
+            continue
+    return rows
+
+
+def _build_index(procs: Sequence[Dict[str, Any]]) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, List[int]]]:
+    by_pid: Dict[int, Dict[str, Any]] = {}
+    children: Dict[int, List[int]] = {}
+    for rec in procs:
+        pid = int(rec["pid"])
+        ppid = int(rec["ppid"])
+        by_pid[pid] = rec
+        children.setdefault(ppid, []).append(pid)
+    return by_pid, children
+
+
+def _descendants(root_pid: int, children: Dict[int, List[int]]) -> List[int]:
+    vis: List[int] = []
+    stack = list(children.get(root_pid, []))
+    seen: Set[int] = set()
+    while stack:
+        cid = stack.pop()
+        if cid in seen:
+            continue
+        seen.add(cid)
+        vis.append(cid)
+        stack.extend(children.get(cid, []))
+    return vis
+
+
+def _has_ood_ancestor(pid: int, by_pid: Dict[int, Dict[str, Any]]) -> bool:
+    cur = pid
+    hop = 0
+    while cur in by_pid and hop < 32:
+        hop += 1
+        rec = by_pid[cur]
+        comm = str(rec.get("comm") or "")
+        args = str(rec.get("args") or "")
+        if comm in {"nginx", "passenger"} or any(m in args for m in OOD_MARKERS):
+            return True
+        nxt = int(rec.get("ppid") or 0)
+        if nxt <= 1 or nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def _is_protected_proc(rec: Dict[str, Any], by_pid: Dict[int, Dict[str, Any]]) -> bool:
+    pid = int(rec["pid"])
+    comm = str(rec.get("comm") or "")
+    args = str(rec.get("args") or "")
+    if comm in PROTECTED_COMMS:
+        return True
+    if any(m in args for m in IDE_SERVER_MARKERS):
+        return True
+    if _has_ood_ancestor(pid, by_pid):
+        return True
+    return False
+
+
+def _is_container_compute_proc(rec: Dict[str, Any]) -> bool:
+    comm = str(rec.get("comm") or "")
+    args = str(rec.get("args") or "")
+    if "Apptainer runtime parent" in args:
+        return True
+    if comm not in CONTAINER_COMMS:
+        return False
+    tokens = args.split()
+    for tok in tokens[1:]:
+        if tok.startswith("-"):
+            continue
+        if tok in ALLOWED_APPTAINER_SUBCMDS:
+            return False
+        break
+    return True
+
+
+def count_stuck_sshd_priv(procs: Sequence[Dict[str, Any]], min_sec: int = STUCK_SSHD_MIN_SEC) -> int:
+    by_pid, children = _build_index(procs)
+    stuck = 0
+    for pid, rec in by_pid.items():
+        if rec.get("uid") is None or int(rec["uid"]) != 0:
+            continue
+        if str(rec.get("comm") or "") != "sshd":
+            continue
+        args = str(rec.get("args") or "")
+        if "[priv]" not in args or not STUCK_PRIV_RE.match(args):
+            continue
+        if int(rec.get("etimes") or 0) < min_sec:
+            continue
+        desc = _descendants(pid, children)
+        has_worker = any(
+            d in by_pid and int(by_pid[d].get("uid") or 0) != 0 and str(by_pid[d].get("comm") or "") == "sshd"
+            for d in desc
+        )
+        if not has_worker:
+            stuck += 1
+    return stuck
+
+
+def find_violating_compute_pids(
+    uid: int,
+    procs: Sequence[Dict[str, Any]],
+    anon_bytes: int,
+) -> Tuple[List[Dict[str, Any]], List[int], List[str]]:
+    """返回 (root_violators, kill_pids_sorted, reasons)。"""
+    by_pid, children = _build_index(procs)
+    user_procs = [p for p in procs if p.get("uid") is not None and int(p["uid"]) == uid]
+    unprotected_by_pid: Dict[int, Dict[str, Any]] = {}
+    for rec in user_procs:
+        if not _is_protected_proc(rec, by_pid):
+            unprotected_by_pid[int(rec["pid"])] = rec
+
+    matched_roots: Set[int] = set()
+    reasons: List[str] = []
+
+    def subtree_stats(rpid: int) -> Tuple[int, int]:
+        total_rss = int(unprotected_by_pid[rpid].get("rss_bytes") or 0)
+        max_cpu = int(unprotected_by_pid[rpid].get("cputime_sec") or 0)
+        for d in _descendants(rpid, children):
+            drec = unprotected_by_pid.get(d)
+            if not drec:
+                continue
+            total_rss += int(drec.get("rss_bytes") or 0)
+            max_cpu = max(max_cpu, int(drec.get("cputime_sec") or 0))
+        return total_rss, max_cpu
+
+    for pid, rec in unprotected_by_pid.items():
+        etimes = int(rec.get("etimes") or 0)
+        pcpu = float(rec.get("pcpu") or 0.0)
+        cputime = int(rec.get("cputime_sec") or 0)
+        tree_rss, _ = subtree_stats(pid)
+
+        hit = False
+        if cputime >= CPU_TIME_THRESHOLD_SEC and (pcpu >= ACTIVE_PCPU_THRESHOLD or tree_rss >= ACTIVE_RSS_BYTES):
+            hit = True
+            reasons.append(f"cpu>={CPU_TIME_THRESHOLD_SEC}s(pid={pid})")
+        elif tree_rss >= PROC_TREE_RSS_THRESHOLD_BYTES:
+            hit = True
+            reasons.append(f"rss>={PROC_TREE_RSS_THRESHOLD_BYTES // GIB}GiB(pid={pid})")
+        elif _is_container_compute_proc(rec) and etimes >= CONTAINER_MIN_ELAPSED_SEC and (
+            cputime >= CONTAINER_CPU_THRESHOLD_SEC or tree_rss >= CONTAINER_RSS_THRESHOLD_BYTES
+        ):
+            hit = True
+            reasons.append(f"container_compute(pid={pid})")
+
+        if hit:
+            matched_roots.add(pid)
+
+    # 若匿名内存 >= 6GiB，补纳入 >= 512MiB 的非白名单大进程，避免分散多进程绕过单树阈值
+    if anon_bytes >= SLICE_ANON_THRESHOLD_BYTES:
+        large_unprot = [
+            pid for pid, rec in unprotected_by_pid.items()
+            if int(rec.get("rss_bytes") or 0) >= ACTIVE_RSS_BYTES
+        ]
+        if large_unprot:
+            reasons.append(f"slice_anon={anon_bytes // MIB}MiB")
+            matched_roots.update(large_unprot)
+
+    if not matched_roots:
+        return [], [], []
+
+    # 去重为最顶层命中根进程
+    top_roots: Set[int] = set()
+    for pid in matched_roots:
+        cur = int(by_pid[pid].get("ppid") or 0)
+        has_matched_anc = False
+        hop = 0
+        while cur in by_pid and hop < 32:
+            hop += 1
+            if cur in matched_roots:
+                has_matched_anc = True
+                break
+            nxt = int(by_pid[cur].get("ppid") or 0)
+            if nxt <= 1 or nxt == cur:
+                break
+            cur = nxt
+        if not has_matched_anc:
+            top_roots.add(pid)
+
+    kill_pids: Set[int] = set()
+    for rpid in top_roots:
+        kill_pids.add(rpid)
+        for d in _descendants(rpid, children):
+            if d in unprotected_by_pid:
+                kill_pids.add(d)
+
+    root_recs = [unprotected_by_pid[p] for p in sorted(top_roots)]
+    return root_recs, sorted(kill_pids), sorted(set(reasons))
+
+
+def evaluate_user_transition(
+    now_ts: int,
+    uid: int,
+    username: str,
+    prev: Dict[str, Any],
+    anon_bytes: int,
+    psi_full_avg60: float,
+    root_violators: Sequence[Dict[str, Any]],
+    kill_pids: Sequence[int],
+    reasons: Sequence[str],
+) -> Tuple[Dict[str, Any], str]:
+    """纯状态转移函数。返回 (next_user_state, action)，action in {'none','throttle','kill','restore'}."""
+    st: Dict[str, Any] = {
+        "username": username,
+        "state": str(prev.get("state") or "normal"),
+        "breach_since_ts": prev.get("breach_since_ts"),
+        "throttled_since_ts": prev.get("throttled_since_ts"),
+        "psi_breach_since_ts": prev.get("psi_breach_since_ts"),
+        "clean_since_ts": prev.get("clean_since_ts"),
+        "last_kill_ts": prev.get("last_kill_ts"),
+        "last_kill_notify_ts": prev.get("last_kill_notify_ts"),
+        "kill_count": int(prev.get("kill_count") or 0),
+        "last_reasons": list(reasons[:6]),
+        "anon_bytes": int(anon_bytes),
+        "psi_full_avg60": round(float(psi_full_avg60), 2),
+    }
+
+    has_violation = bool(kill_pids)
+    psi_fast = has_violation and psi_full_avg60 >= PSI_FAST_THRESHOLD and anon_bytes >= PSI_FAST_ANON_BYTES
+
+    if not has_violation:
+        st["breach_since_ts"] = None
+        st["psi_breach_since_ts"] = None
+        if st["state"] == "throttled":
+            if st["clean_since_ts"] is None:
+                st["clean_since_ts"] = now_ts
+            if (now_ts - int(st["clean_since_ts"])) >= RECOVER_CLEAN_SEC:
+                st["state"] = "normal"
+                st["throttled_since_ts"] = None
+                st["clean_since_ts"] = None
+                return st, "restore"
+        else:
+            st["clean_since_ts"] = None
+        return st, "none"
+
+    # 当前存在违规
+    st["clean_since_ts"] = None
+    if st["breach_since_ts"] is None:
+        st["breach_since_ts"] = now_ts
+    if psi_fast:
+        if st["psi_breach_since_ts"] is None:
+            st["psi_breach_since_ts"] = now_ts
+    else:
+        st["psi_breach_since_ts"] = None
+
+    # 快轨熔断：PSI full avg60 >= 50% 且 anon >= 4GiB 且违规持续 >= 3 min
+    if psi_fast and (now_ts - int(st["psi_breach_since_ts"])) >= PSI_FAST_DEBOUNCE_SEC:
+        if st["last_kill_ts"] is None or (now_ts - int(st["last_kill_ts"])) >= PSI_FAST_DEBOUNCE_SEC:
+            st["state"] = "throttled"
+            st["throttled_since_ts"] = st["throttled_since_ts"] or now_ts
+            st["breach_since_ts"] = None
+            st["psi_breach_since_ts"] = None
+            st["last_kill_ts"] = now_ts
+            st["kill_count"] += 1
+            return st, "kill"
+
+    if st["state"] == "normal":
+        if (now_ts - int(st["breach_since_ts"])) >= THROTTLE_DEBOUNCE_SEC:
+            st["state"] = "throttled"
+            st["throttled_since_ts"] = now_ts
+            return st, "throttle"
+        return st, "none"
+
+    # state == "throttled": 降频后继续违规 >= 10 min -> 强杀
+    ref_ts = int(st["throttled_since_ts"] or st["breach_since_ts"] or now_ts)
+    if st["last_kill_ts"] is not None:
+        ref_ts = max(ref_ts, int(st["last_kill_ts"]))
+    if (now_ts - ref_ts) >= THROTTLE_TO_KILL_SEC:
+        st["breach_since_ts"] = None
+        st["psi_breach_since_ts"] = None
+        st["last_kill_ts"] = now_ts
+        st["kill_count"] += 1
+        return st, "kill"
+    return st, "none"
+
+
+def terminate_pids(pids: Sequence[int], grace_sec: float = 5.0) -> int:
+    alive: List[int] = []
+    for pid in pids:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+            alive.append(int(pid))
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if not alive:
+        return 0
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        rem = [p for p in alive if Path(f"/proc/{p}").exists()]
+        if not rem:
+            return len(alive)
+        time.sleep(0.2)
+    for pid in alive:
+        if Path(f"/proc/{pid}").exists():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    return len(alive)
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_state(state_path: Path) -> Dict[str, Any]:
+    if not state_path.is_file():
+        return {"schema_version": 1, "kills_total": 0, "users": {}, "history": []}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("state not dict")
+        data.setdefault("schema_version", 1)
+        data.setdefault("kills_total", 0)
+        data.setdefault("users", {})
+        data.setdefault("history", [])
+        return data
+    except (OSError, ValueError):
+        return {
+            "schema_version": 1,
+            "kills_total": 0,
+            "users": {},
+            "history": [],
+        }
+
+
+def save_state(state_path: Path, state: Dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_path.parent, 0o700)
+    if len(state.get("history") or []) > HISTORY_LIMIT:
+        state["history"] = state["history"][-HISTORY_LIMIT:]
+    atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+
+def _prom_escape(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
+
+
+def render_prom_metrics(
+    now_ts: int,
+    throttled_users: int,
+    stuck_sshd_priv: int,
+    kills_total: int,
+    user_metrics: Sequence[Dict[str, Any]],
+) -> str:
+    lines = [
+        "# HELP opl_edge_login_guard_timestamp_seconds Unix timestamp of last opl-edge-login-guard run.",
+        "# TYPE opl_edge_login_guard_timestamp_seconds gauge",
+        f"opl_edge_login_guard_timestamp_seconds {now_ts}",
+        "# HELP opl_edge_login_guard_throttled_users Number of non-admin user slices currently throttled.",
+        "# TYPE opl_edge_login_guard_throttled_users gauge",
+        f"opl_edge_login_guard_throttled_users {throttled_users}",
+        "# HELP opl_edge_login_guard_stuck_sshd_priv_total Workerless sshd [priv] processes stuck >=45s.",
+        "# TYPE opl_edge_login_guard_stuck_sshd_priv_total gauge",
+        f"opl_edge_login_guard_stuck_sshd_priv_total {stuck_sshd_priv}",
+        "# HELP opl_edge_login_guard_kills_total Cumulative runaway edge compute process terminations.",
+        "# TYPE opl_edge_login_guard_kills_total counter",
+        f"opl_edge_login_guard_kills_total {kills_total}",
+        "# HELP opl_edge_user_slice_anon_bytes Anonymous memory bytes (excludes SFTP file cache) in user-<uid>.slice.",
+        "# TYPE opl_edge_user_slice_anon_bytes gauge",
+        "# HELP opl_edge_user_slice_memory_psi_full_avg60 Memory PSI full avg60 percent in user-<uid>.slice.",
+        "# TYPE opl_edge_user_slice_memory_psi_full_avg60 gauge",
+        "# HELP opl_edge_user_slice_throttled Whether user-<uid>.slice is currently throttled (1=yes, 0=no).",
+        "# TYPE opl_edge_user_slice_throttled gauge",
+    ]
+    for item in sorted(user_metrics, key=lambda x: x["username"]):
+        u = _prom_escape(item["username"])
+        lines.append(f'opl_edge_user_slice_anon_bytes{{user="{u}"}} {int(item["anon_bytes"])}')
+        lines.append(f'opl_edge_user_slice_memory_psi_full_avg60{{user="{u}"}} {float(item["psi_full_avg60"]):.2f}')
+        lines.append(f'opl_edge_user_slice_throttled{{user="{u}"}} {1 if item["throttled"] else 0}')
+    return "\n".join(lines) + "\n"
+
+
+def _format_cmd_summary(recs: Sequence[Dict[str, Any]]) -> str:
+    parts = []
+    for r in recs[:5]:
+        parts.append(f"PID {r['pid']} ({r['comm']}, {r['rss_bytes'] // MIB} MiB, CPU {r['cputime_sec'] // 60}m)")
+    return "；".join(parts) or "未知进程"
+
+
+def run_once(
+    dry_run: bool = False,
+    state_dir: Path = Path(DEFAULT_STATE_DIR),
+    prom_out: Path = Path(DEFAULT_PROM_OUT),
+    cgroup_user_dir: Path = Path(DEFAULT_CGROUP_USER_DIR),
+    member_dir_path: Path = Path(DEFAULT_MEMBER_DIR),
+    runner: RunnerFn = default_runner,
+    notify_fn: NotifyFn = default_notify,
+    now_ts: Optional[int] = None,
+) -> Dict[str, Any]:
+    ts = int(time.time()) if now_ts is None else int(now_ts)
+    state_path = state_dir / "state.json"
+    state = load_state(state_path)
+    admin_uids = load_admin_uids(member_dir_path)
+    slices = read_user_slices(cgroup_user_dir)
+    procs = collect_procs()
+    stuck_sshd = count_stuck_sshd_priv(procs)
+
+    users_state: Dict[str, Any] = state.setdefault("users", {})
+    history: List[Dict[str, Any]] = state.setdefault("history", [])
+    kills_total = int(state.get("kills_total") or 0)
+
+    # 汇总活跃 slice 与历史仍处于 throttled 的用户
+    candidate_uids: Set[int] = set(slices.keys())
+    for k, udata in users_state.items():
+        if k.isdigit() and str(udata.get("state") or "") == "throttled":
+            candidate_uids.add(int(k))
+
+    actions_taken: List[Dict[str, Any]] = []
+    user_metrics: List[Dict[str, Any]] = []
+    throttled_count = 0
+
+    for uid in sorted(candidate_uids):
+        username = resolve_username(uid)
+        sinfo = slices.get(uid, {"anon_bytes": 0, "psi_full_avg60": 0.0})
+        anon_bytes = int(sinfo["anon_bytes"])
+        psi_avg60 = float(sinfo["psi_full_avg60"])
+
+        if uid in admin_uids:
+            if uid in slices:
+                user_metrics.append({
+                    "username": username,
+                    "anon_bytes": anon_bytes,
+                    "psi_full_avg60": psi_avg60,
+                    "throttled": False,
+                })
+            continue
+
+        root_violators, kill_pids, reasons = find_violating_compute_pids(uid, procs, anon_bytes)
+        prev = users_state.get(str(uid)) or {}
+        next_st, action = evaluate_user_transition(
+            now_ts=ts,
+            uid=uid,
+            username=username,
+            prev=prev,
+            anon_bytes=anon_bytes,
+            psi_full_avg60=psi_avg60,
+            root_violators=root_violators,
+            kill_pids=kill_pids,
+            reasons=reasons,
+        )
+
+        if action != "none":
+            rec_info = {
+                "ts": ts,
+                "uid": uid,
+                "username": username,
+                "action": action,
+                "reasons": reasons,
+                "kill_pids": kill_pids,
+                "anon_mib": anon_bytes // MIB,
+                "psi_full_avg60": round(psi_avg60, 2),
+                "dry_run": dry_run,
+            }
+            actions_taken.append(rec_info)
+
+            if not dry_run:
+                if action == "throttle":
+                    runner(["systemctl", "set-property", "--runtime", f"user-{uid}.slice", f"CPUQuota={THROTTLE_CPU_QUOTA}"], 10)
+                    notify_fn({
+                        "username": username,
+                        "alertname": "EdgeLoginComputeThrottle",
+                        "severity": "warning",
+                        "bypass_cooldown": False,
+                        "subject": f"[{BRAND_SHORT} 登录节点护栏] 检测到重计算，已临时降频至 1 核",
+                        "body_text": (
+                            f"登录节点 {EDGE_HOST} 检测到你的账号（{username}）存在超出登录节点规范的计算负载"
+                            f"（匿名内存 {anon_bytes // MIB} MiB，内存 PSI {psi_avg60:.1f}%）：{_format_cmd_summary(root_violators)}。\n\n"
+                            f"系统已自动将你在登录节点的 CPU 配额临时降频至 {THROTTLE_CPU_QUOTA}（1 核）。"
+                            "若持续超过 10 分钟或触发高内存压力（PSI>=50% 且匿名内存>=4 GiB），系统将自动终止该违规计算进程树（不会影响你的 SFTP/rsync 文件传输、Slurm 计算节点作业与共享数据）。\n\n"
+                            "请立即改用计算节点执行：\n"
+                            "1. 持久调试终端：opl-dev up && opl-dev ssh\n"
+                            "2. 交互/批处理：srun / sbatch\n"
+                            f"3. 图形化 RStudio/Jupyter：{PORTAL_BASE_URL}"
+                        ),
+                    })
+                    history.append(rec_info)
+                elif action == "kill":
+                    killed = terminate_pids(kill_pids, grace_sec=5.0)
+                    runner(["systemctl", "set-property", "--runtime", f"user-{uid}.slice", f"CPUQuota={THROTTLE_CPU_QUOTA}"], 10)
+                    kills_total += killed
+                    last_kn = next_st.get("last_kill_notify_ts")
+                    if last_kn is None or (ts - int(last_kn)) >= KILL_NOTIFY_COOLDOWN_SEC:
+                        notify_fn({
+                            "username": username,
+                            "alertname": "EdgeLoginComputeTerminated",
+                            "severity": "critical",
+                            "bypass_cooldown": True,
+                            "subject": f"[{BRAND_SHORT} 登录节点护栏] 已自动终止违规重计算进程",
+                            "body_text": (
+                                f"登录节点 {EDGE_HOST} 检测到你的账号（{username}）持续运行重计算或引发高内存窒息"
+                                f"（匿名内存 {anon_bytes // MIB} MiB，内存 PSI {psi_avg60:.1f}%），"
+                                f"已自动终止 {killed} 个违规计算进程：{_format_cmd_summary(root_violators)}。\n\n"
+                                "你的共享存储数据、SFTP 传输及 Slurm 计算节点作业均不受影响。合规 30 分钟后配额将自动恢复。\n\n"
+                                "请改用计算节点：\n"
+                                "1. 持久调试：opl-dev up && opl-dev ssh\n"
+                                "2. 作业提交：srun / sbatch\n"
+                                f"3. 图形工作台：{PORTAL_BASE_URL}"
+                            ),
+                        })
+                        next_st["last_kill_notify_ts"] = ts
+                    rec_info["killed"] = killed
+                    history.append(rec_info)
+                elif action == "restore":
+                    runner(["systemctl", "set-property", "--runtime", f"user-{uid}.slice", f"CPUQuota={NORMAL_CPU_QUOTA}"], 10)
+                    history.append(rec_info)
+
+        if not dry_run:
+            users_state[str(uid)] = next_st
+        is_throttled = (next_st["state"] == "throttled")
+        if is_throttled:
+            throttled_count += 1
+        if uid in slices or is_throttled:
+            user_metrics.append({
+                "username": username,
+                "anon_bytes": anon_bytes,
+                "psi_full_avg60": psi_avg60,
+                "throttled": is_throttled,
+            })
+
+    # 清理不再存在且已恢复正常的旧状态项
+    if not dry_run:
+        for k in list(users_state.keys()):
+            if k.isdigit() and int(k) not in slices and str(users_state[k].get("state") or "") == "normal":
+                if users_state[k].get("breach_since_ts") is None and users_state[k].get("last_kill_ts") is None:
+                    users_state.pop(k, None)
+        state["kills_total"] = kills_total
+        save_state(state_path, state)
+        prom_text = render_prom_metrics(ts, throttled_count, stuck_sshd, kills_total, user_metrics)
+        atomic_write_text(prom_out, prom_text, mode=0o644)
+
+    return {
+        "timestamp": ts,
+        "dry_run": dry_run,
+        "stuck_sshd_priv_total": stuck_sshd,
+        "throttled_users": throttled_count,
+        "kills_total": kills_total,
+        "active_slices": len(slices),
+        "actions": actions_taken,
+        "users": user_metrics,
+    }
+
+
+def run_self_test() -> int:
+    assert parse_cputime_sec("00:15:00") == 900
+    assert parse_cputime_sec("2-01:02:03") == 2 * 86400 + 3723
+    assert parse_memory_stat_anon("anon 43139072\nfile 3984678912\n") == 43139072
+    assert parse_psi_full_avg60("some avg10=80.0 avg60=70.5 avg300=60.0\nfull avg10=55.0 avg60=52.34 avg300=40.0\n") == 52.34
+
+    with tempfile.TemporaryDirectory(prefix="opl_edge_guard_test_") as td:
+        tdir = Path(td)
+        # 1) 管理员动态识别
+        mdir = tdir / "member-directory.json"
+        mdir.write_text(json.dumps({
+            "members": {
+                "opsadmin": {"role": "admin"},
+                "customadmin": {"role": "admin"},
+                "member15": {"role": "collab_trusted"},
+            }
+        }), encoding="utf-8")
+        admins = load_admin_uids(mdir, uid_lookup=lambda u: {"opsadmin": 2002, "customadmin": 2099, "member15": 2016}.get(u))
+        assert {2002, 2099}.issubset(admins) and 2016 not in admins
+
+        # 2) SFTP 大文件 file cache (3.7GiB) + anon (41MiB) 零误触发
+        sftp_procs = [
+            {"pid": 100, "ppid": 1, "uid": 2016, "etimes": 36000, "cputime_sec": 1200, "pcpu": 20.0, "rss_bytes": 15 * MIB, "comm": "sshd", "args": "sshd: member15@notty"},
+            {"pid": 101, "ppid": 100, "uid": 2016, "etimes": 36000, "cputime_sec": 1500, "pcpu": 30.0, "rss_bytes": 10 * MIB, "comm": "sftp-server", "args": "/usr/lib/openssh/sftp-server"},
+            {"pid": 102, "ppid": 1, "uid": 2016, "etimes": 36000, "cputime_sec": 1800, "pcpu": 10.0, "rss_bytes": 1200 * MIB, "comm": "node", "args": "/home/member15/.vscode-server/cli/servers/node server.js"},
+            # OOD PUN 保护
+            {"pid": 200, "ppid": 1, "uid": 2016, "etimes": 9000, "cputime_sec": 1000, "pcpu": 15.0, "rss_bytes": 200 * MIB, "comm": "nginx", "args": "nginx: master /var/lib/ondemand-nginx/puns/member15.conf"},
+            {"pid": 201, "ppid": 200, "uid": 2016, "etimes": 9000, "cputime_sec": 1200, "pcpu": 15.0, "rss_bytes": 7 * GIB, "comm": "python3", "args": "python3 /opt/ood/ondemand/helper.py"},
+        ]
+        rv, kp, rs = find_violating_compute_pids(2016, sftp_procs, anon_bytes=41 * MIB)
+        assert not rv and not kp and not rs, (rv, kp, rs)
+
+        # 3) 违规 R 计算 + Apptainer 识别
+        bad_procs = sftp_procs + [
+            {"pid": 300, "ppid": 1, "uid": 2016, "etimes": 1200, "cputime_sec": 20, "pcpu": 0.1, "rss_bytes": 15 * MIB, "comm": "starter", "args": "Apptainer runtime parent: jupyter.sif"},
+            {"pid": 301, "ppid": 300, "uid": 2016, "etimes": 1200, "cputime_sec": 1100, "pcpu": 95.0, "rss_bytes": 6500 * MIB, "comm": "R", "args": "/data/home/member15/R --no-echo"},
+            # 僵滞 sshd [priv] 计数 + 正常 sshd
+            {"pid": 10, "ppid": 1, "uid": 0, "etimes": 9000, "cputime_sec": 10, "pcpu": 0.0, "rss_bytes": 9 * MIB, "comm": "sshd", "args": "sshd: /usr/sbin/sshd -D"},
+            {"pid": 11, "ppid": 10, "uid": 0, "etimes": 120, "cputime_sec": 0, "pcpu": 0.0, "rss_bytes": 9 * MIB, "comm": "sshd", "args": "sshd: member15 [priv]"},
+            {"pid": 12, "ppid": 10, "uid": 0, "etimes": 120, "cputime_sec": 0, "pcpu": 0.0, "rss_bytes": 9 * MIB, "comm": "sshd", "args": "sshd: member16 [priv]"},
+            {"pid": 13, "ppid": 12, "uid": 2017, "etimes": 120, "cputime_sec": 0, "pcpu": 0.0, "rss_bytes": 7 * MIB, "comm": "sshd", "args": "sshd: member16@pts/0"},
+        ]
+        rv, kp, rs = find_violating_compute_pids(2016, bad_procs, anon_bytes=6 * GIB)
+        assert [x["pid"] for x in rv] == [300] and kp == [300, 301], (rv, kp, rs)
+        assert count_stuck_sshd_priv(bad_procs) == 1
+
+        # 4) 常规状态机：3m 降频 -> 10m 强杀 -> 30m 恢复
+        st, act = evaluate_user_transition(1000, 2016, "member15", {}, 6 * GIB, 10.0, rv, kp, rs)
+        assert act == "none" and st["state"] == "normal"
+        st, act = evaluate_user_transition(1180, 2016, "member15", st, 6 * GIB, 10.0, rv, kp, rs)
+        assert act == "throttle" and st["state"] == "throttled"
+        st, act = evaluate_user_transition(1779, 2016, "member15", st, 6 * GIB, 10.0, rv, kp, rs)
+        assert act == "none" and st["state"] == "throttled"
+        st, act = evaluate_user_transition(1780, 2016, "member15", st, 6 * GIB, 10.0, rv, kp, rs)
+        assert act == "kill" and st["kill_count"] == 1
+        st, act = evaluate_user_transition(1840, 2016, "member15", st, 50 * MIB, 0.0, [], [], [])
+        assert act == "none" and st["clean_since_ts"] == 1840
+        st, act = evaluate_user_transition(3640, 2016, "member15", st, 50 * MIB, 0.0, [], [], [])
+        assert act == "restore" and st["state"] == "normal"
+
+        # 5) 快轨熔断：PSI>=50 且 anon>=4GiB 连续 3m 直接强杀
+        st2, act2 = evaluate_user_transition(2000, 2016, "member15", {}, 4 * GIB, 55.0, rv, kp, rs)
+        assert act2 == "none"
+        st2, act2 = evaluate_user_transition(2180, 2016, "member15", st2, 4 * GIB, 55.0, rv, kp, rs)
+        assert act2 == "kill" and st2["state"] == "throttled"
+
+        # 6) 原子写 state + .prom 格式校验
+        st_path = tdir / "state" / "state.json"
+        save_state(st_path, {"schema_version": 1, "kills_total": 2, "users": {"2016": st2}, "history": []})
+        assert (st_path.stat().st_mode & 0o777) == 0o600
+        assert (st_path.parent.stat().st_mode & 0o777) == 0o700
+        prom_txt = render_prom_metrics(
+            2180, 1, 1, 2,
+            [{"username": "member15", "anon_bytes": 4 * GIB, "psi_full_avg60": 55.0, "throttled": True}],
+        )
+        assert 'opl_edge_user_slice_anon_bytes{user="member15"} 4294967296' in prom_txt
+        assert "opl_edge_login_guard_stuck_sshd_priv_total 1" in prom_txt
+
+    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore & prom format verified.")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="edge-01 lightweight Arbiter2 login-node compute guard")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+    ap.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
+    ap.add_argument("--prom-out", default=DEFAULT_PROM_OUT)
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    lock_path = Path(args.lock_file)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w", encoding="utf-8") as lfh:
+        try:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[INFO] another opl-edge-login-guard instance is running; skipping.", file=sys.stderr)
+            return 0
+        summary = run_once(
+            dry_run=args.dry_run,
+            state_dir=Path(args.state_dir),
+            prom_out=Path(args.prom_out),
+        )
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

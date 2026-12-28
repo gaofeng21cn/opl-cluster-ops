@@ -1,0 +1,7 @@
+UnifiedName,业务IP,带外BMC_IP,BMC状态,机柜U位,设备名称,主机名,硬件型号,序列号SN,操作系统,CPU线程,内存GiB,GPU配置,网卡速率,存储分组,本地与挂载存储,硬件健康状态,软件基线状态,关键缺口/待办,单机档案路径
+ctrl-01,192.0.2.10,198.51.100.10,OK,R-01/U38-39,Control 01,ctrl-01,Generic 1U,DEMO-SN-0001,Ubuntu 24.04,32,128,-,25G,-,2x1TB NVMe,OK,Aligned,-,-
+edge-01,192.0.2.11,198.51.100.11,OK,R-01/U36-37,Edge 01,edge-01,Generic 1U,DEMO-SN-0002,Ubuntu 24.04,32,128,-,25G,-,2x1TB NVMe,OK,Aligned,-,-
+gpu-node-01,192.0.2.12,198.51.100.12,OK,R-01/U30-33,GPU 01,gpu-node-01,Generic 4U GPU,DEMO-SN-0003,Ubuntu 24.04,128,1024,8x A100-80G,25G,-,4x3.84TB NVMe,OK,Aligned,-,-
+gpu-node-02,192.0.2.13,198.51.100.13,OK,R-01/U26-29,GPU 02,gpu-node-02,Generic 4U GPU,DEMO-SN-0004,Ubuntu 24.04,128,512,8x RTX3090-24G,25G,-,4x3.84TB NVMe,OK,Aligned,-,-
+cpu-node-01,192.0.2.14,198.51.100.14,OK,R-01/U22-23,CPU 01,cpu-node-01,Generic 2U,DEMO-SN-0005,Ubuntu 24.04,96,768,-,25G,-,2x3.84TB NVMe,OK,Aligned,-,-
+stor-01,192.0.2.15,198.51.100.15,OK,R-01/U16-19,Storage 01,stor-01,Generic 4U Storage,DEMO-SN-0006,Ubuntu 24.04,64,512,-,25G,pool1p+archive-z01,24x16TB HDD,OK,Aligned,-,-

@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 2,
+  "collectedAt": "2026-12-28T01:58:00Z",
+  "collectorHost": "ctrl-01.cluster.example.test",
+  "domains": {
+    "ledger": {
+      "status": "ok",
+      "collectedAt": "2026-12-28T01:58:00Z",
+      "ageSec": 120,
+      "staleAfterSec": 1800,
+      "error": ""
+    },
+    "storageFacts": {
+      "status": "ok",
+      "collectedAt": "2026-12-28T01:57:00Z",
+      "ageSec": 180,
+      "staleAfterSec": 1200,
+      "error": ""
+    },
+    "tokenSync": {
+      "status": "ok",
+      "collectedAt": "2026-12-28T01:58:00Z",
+      "ageSec": 120,
+      "staleAfterSec": 1800,
+      "error": ""
+    }
+  },
+  "storageVolumes": [
+    {
+      "id": "vol-work-primary",
+      "mount": "/pool/work-primary",
+      "shortTitle": "Primary Work Pool",
+      "fullTitle": "Primary Shared Work Pool",
+      "capacityLabel": "250.0 TiB",
+      "healthTag": "",
+      "poolRole": "warm_active",
+      "readOnly": false,
+      "usedGib": 89600.0,
+      "totalGib": 256000.0,
+      "usedPct": 35.0
+    }
+  ],
+  "userResources": [
+    {
+      "userId": "alice",
+      "userKey": "alice",
+      "account": "alice",
+      "user": "Alice",
+      "displayName": "Alice",
+      "cpuCoresUsed": 16.0,
+      "memUsedGib": 64.0,
+      "gpuCards": 1,
+      "aiCardCount": 1,
+      "gpuVramGib": 64.0,
+      "aiVramUsedGib": 64.0,
+      "storageUsedGib": 2048.0,
+      "billing": {
+        "7d": {
+          "totalYuan": 960.0,
+          "gpuYuan": 820.0,
+          "storageMonthlyYuan": 140.0
+        }
+      }
+    },
+    {
+      "userId": "bob",
+      "userKey": "bob",
+      "account": "bob",
+      "user": "Bob",
+      "displayName": "Bob",
+      "cpuCoresUsed": 8.0,
+      "memUsedGib": 32.0,
+      "gpuCards": 1,
+      "aiCardCount": 1,
+      "gpuVramGib": 32.0,
+      "aiVramUsedGib": 32.0,
+      "storageUsedGib": 512.0,
+      "billing": {
+        "7d": {
+          "totalYuan": 380.0,
+          "gpuYuan": 320.0,
+          "idleGpuWasteYuan": 120.0
+        }
+      }
+    }
+  ],
+  "cloudCost": {
+    "currency": "CNY",
+    "currencySymbol": "¥",
+    "defaultWindow": "7d",
+    "windows": {
+      "7d": {
+        "summary": {
+          "personalTotalYuan": 1340.0
+        },
+        "byUser": {
+          "alice": {
+            "totalYuan": 960.0,
+            "gpuYuan": 820.0
+          },
+          "bob": {
+            "totalYuan": 380.0,
+            "gpuYuan": 320.0,
+            "idleGpuWasteYuan": 120.0
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/notify-policy.v1.schema.json",
+  "title": "OPL Notify Policy v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "cooldownSec",
+    "activeNoticeTtlSec",
+    "memberNoticeRules",
+    "defaultMemberNoticeRule"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "userAgent": {
+      "type": "string"
+    },
+    "barkGroup": {
+      "type": "string"
+    },
+    "defaultDigestTitle": {
+      "type": "string"
+    },
+    "cooldownSec": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "activeNoticeTtlSec": {
+      "type": "integer",
+      "minimum": 60
+    },
+    "ignoredMemberNames": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "inactiveMemberStates": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "ccOnSeverities": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "memberNoticeRules": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "defaultMemberNoticeRule": {
+      "type": "object",
+      "required": [
+        "id",
+        "subjectTemplate",
+        "intro"
+      ]
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "cluster": "demo-cluster",
+  "controllers": [
+    "ctrl-01"
+  ],
+  "controller_port": 6817,
+  "accounting_port": 6819
+}

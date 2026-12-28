@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/disk-fleet.v1.schema.json",
+  "title": "OPL Physical Disk Fleet Health & Replacement Contract v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "collectedAt",
+    "collectorHost",
+    "cadence",
+    "summary",
+    "actionQueue",
+    "nodes"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "collectedAt": {
+      "type": "string",
+      "minLength": 10
+    },
+    "collectorHost": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cadence": {
+      "type": "object",
+      "required": [
+        "interval",
+        "scheduleLabel"
+      ]
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "nodesTotal",
+        "nodesScanned",
+        "drivesTotal",
+        "replaceNowCount",
+        "replacePreventiveCount",
+        "watchCount",
+        "healthyCount",
+        "unacknowledgedActionCount",
+        "deltaCount"
+      ]
+    },
+    "actionQueue": {
+      "type": "array"
+    },
+    "nodes": {
+      "type": "array"
+    }
+  }
+}

@@ -1,0 +1,202 @@
+{
+  "_comment": "100% synthetic managed accounts fixture for offline self-tests",
+  "uidPolicy": {
+    "minUid": 2000,
+    "maxUid": 2999,
+    "reservedAdmins": {
+      "admin01": 2000
+    }
+  },
+  "hostGroups": {
+    "pool_edge": [
+      {
+        "id": "edge-01",
+        "ip": "192.0.2.11",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      }
+    ],
+    "pool_cpu_std": [
+      {
+        "id": "cpu-node-01",
+        "ip": "192.0.2.14",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "stor-01",
+        "ip": "192.0.2.15",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      }
+    ],
+    "pool_ai_gpu": [
+      {
+        "id": "gpu-node-01",
+        "ip": "192.0.2.12",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "gpu-node-02",
+        "ip": "192.0.2.13",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      }
+    ],
+    "lab_all_admin": [
+      {
+        "id": "ctrl-01",
+        "ip": "192.0.2.10",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "edge-01",
+        "ip": "192.0.2.11",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "gpu-node-01",
+        "ip": "192.0.2.12",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "gpu-node-02",
+        "ip": "192.0.2.13",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "cpu-node-01",
+        "ip": "192.0.2.14",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      },
+      {
+        "id": "stor-01",
+        "ip": "192.0.2.15",
+        "user": "opsadmin",
+        "privilegedVia": "sudo"
+      }
+    ]
+  },
+  "tierDefaults": {
+    "admin": {
+      "sudo": true,
+      "slurmQos": "admin"
+    },
+    "internal": {
+      "sudo": false,
+      "slurmQos": "normal"
+    },
+    "collab_trusted": {
+      "sudo": false,
+      "slurmQos": "normal"
+    },
+    "collab_ext": {
+      "sudo": false,
+      "slurmQos": "collab_ext",
+      "resourceLimits": {
+        "cpuQuota": "1600%",
+        "memoryMax": "64G",
+        "tasksMax": 512
+      }
+    }
+  },
+  "accounts": [
+    {
+      "username": "admin01",
+      "uid": 2000,
+      "tier": "admin",
+      "state": "active",
+      "role": "pi",
+      "primaryPool": "pool1p",
+      "sudo": true,
+      "groups": [
+        "lab_all_admin"
+      ],
+      "shell": "/bin/bash",
+      "email": "admin01@example.test",
+      "comment": "Alex Admin (PI Admin)",
+      "sshPubKeys": [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey0001 admin01@example.test"
+      ]
+    },
+    {
+      "username": "alice",
+      "uid": 2001,
+      "tier": "internal",
+      "state": "active",
+      "role": "member",
+      "primaryPool": "pool1p",
+      "sudo": false,
+      "groups": [
+        "pool_edge",
+        "pool_cpu_std",
+        "pool_ai_gpu"
+      ],
+      "shell": "/bin/bash",
+      "email": "alice@example.test",
+      "comment": "Alice Example (Internal Researcher)",
+      "sshPubKeys": [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey0002 alice@example.test"
+      ]
+    },
+    {
+      "username": "bob",
+      "uid": 2002,
+      "tier": "collab_trusted",
+      "state": "active",
+      "role": "member",
+      "primaryPool": "pool2p",
+      "sudo": false,
+      "groups": [
+        "pool_edge",
+        "pool_cpu_std",
+        "pool_ai_gpu"
+      ],
+      "shell": "/bin/bash",
+      "email": "bob@example.test",
+      "comment": "Bob Sample (Trusted Collaborator)",
+      "sshPubKeys": [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey0003 bob@example.test"
+      ]
+    },
+    {
+      "username": "carol",
+      "uid": 2003,
+      "tier": "collab_ext",
+      "state": "active",
+      "role": "member",
+      "primaryPool": "pool1p",
+      "sudo": false,
+      "groups": [
+        "pool_edge",
+        "pool_cpu_std"
+      ],
+      "shell": "/bin/bash",
+      "email": "carol@example.test",
+      "comment": "Carol Demo (External Collaborator)",
+      "sshPubKeys": []
+    },
+    {
+      "username": "retired01",
+      "uid": 2098,
+      "tier": "internal",
+      "state": "retired",
+      "role": "member",
+      "primaryPool": "pool1p",
+      "sudo": false,
+      "groups": [
+        "pool_edge"
+      ],
+      "shell": "/usr/sbin/nologin",
+      "email": "retired01@example.test",
+      "comment": "Retired Example (Alumni)",
+      "sshPubKeys": []
+    }
+  ]
+}

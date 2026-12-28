@@ -1,0 +1,6 @@
+---
+name: RStudio Server Interactive
+category: Interactive Apps
+subcategory: Compute
+role: batch_connect
+description: Synthetic RStudio Server Interactive session template for demo-cluster.

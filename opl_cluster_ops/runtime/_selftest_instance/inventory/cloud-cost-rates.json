@@ -1,0 +1,26 @@
+{
+  "_comment": "Synthetic reference unit rates for cloud-equivalent cost ledger",
+  "currency": "CNY",
+  "currencySymbol": "¥",
+  "monthDays": 30.0,
+  "compute": {
+    "cpuCoreHour": 0.25,
+    "memBaseGibPerCore": 4.0,
+    "memExtraGibHour": 0.02,
+    "gpuHour": {
+      "a100": 25.0,
+      "ppu": 18.0,
+      "pro6000": 20.0,
+      "rtx3090": 6.0,
+      "default": 6.0
+    }
+  },
+  "storageGibMonth": {
+    "shared_hot": 0.35,
+    "local_fast": 0.25,
+    "cold_archive": 0.05
+  },
+  "token": {
+    "usdToCny": 7.2
+  }
+}

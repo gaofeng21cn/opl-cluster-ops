@@ -1,0 +1,62 @@
+{
+  "_comment": "100% synthetic identity directory fixture",
+  "canonicalAliases": {
+    "alice_old": "alice",
+    "bob_legacy": "bob"
+  },
+  "pendingConfirmationAliases": {},
+  "displayLabels": {
+    "admin01": "PI Admin"
+  },
+  "userDisplayNames": {
+    "admin01": "Alex Admin",
+    "alice": "Alice Example",
+    "bob": "Bob Sample",
+    "carol": "Carol Demo",
+    "retired01": "Retired Example"
+  },
+  "retiredExcludedUsers": [
+    "retired01"
+  ],
+  "opsViewerOnlyUsers": [
+    "ops_viewer_demo"
+  ],
+  "teams": {
+    "pi_internal": {
+      "name": "Core Research Group",
+      "lead": "admin01",
+      "cc": [],
+      "isPiGlobal": true,
+      "members": [
+        "admin01",
+        "alice"
+      ]
+    },
+    "collab_team": {
+      "name": "Collaborative Systems Team",
+      "lead": "bob",
+      "members": [
+        "bob",
+        "carol"
+      ]
+    }
+  },
+  "dormantUsers": [],
+  "ignoredSystemUsers": [
+    "nobody",
+    "slurm",
+    "munge",
+    "daemon",
+    "messagebus",
+    "systemd-network"
+  ],
+  "sharedLoginAccounts": [
+    "root",
+    "install",
+    "test"
+  ],
+  "ignoredIcfsProjectDirs": [
+    "shared-benchmark",
+    "public-cohort"
+  ]
+}

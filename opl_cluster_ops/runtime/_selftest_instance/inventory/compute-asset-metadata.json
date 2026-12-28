@@ -1,0 +1,94 @@
+{
+  "_comment": "Synthetic compute and storage probe targets",
+  "siteName": "OPL Demo Cluster",
+  "collectorHost": "ctrl-01",
+  "computeTargets": [
+    {
+      "id": "edge-01",
+      "sshAlias": "edge-01",
+      "ip": "192.0.2.11",
+      "user": "opsadmin",
+      "nodeMode": "edge",
+      "displayName": "Edge Login 01",
+      "roleLabel": "OOD Gateway",
+      "enabled": false,
+      "hardwareGroup": "edge"
+    },
+    {
+      "id": "gpu-node-01",
+      "sshAlias": "gpu-node-01",
+      "ip": "192.0.2.12",
+      "user": "opsadmin",
+      "nodeMode": "gpu",
+      "displayName": "GPU Compute 01",
+      "roleLabel": "8x GPU Worker",
+      "enabled": true,
+      "hardwareGroup": "gpu"
+    },
+    {
+      "id": "gpu-node-02",
+      "sshAlias": "gpu-node-02",
+      "ip": "192.0.2.13",
+      "user": "opsadmin",
+      "nodeMode": "inference_service",
+      "displayName": "GPU Compute 02",
+      "roleLabel": "8x GPU Worker",
+      "enabled": true,
+      "hardwareGroup": "gpu"
+    },
+    {
+      "id": "cpu-node-01",
+      "sshAlias": "cpu-node-01",
+      "ip": "192.0.2.14",
+      "user": "opsadmin",
+      "nodeMode": "cpu",
+      "displayName": "CPU Compute 01",
+      "roleLabel": "High-Memory CPU Worker",
+      "enabled": true,
+      "hardwareGroup": "cpu"
+    }
+  ],
+  "storageTargets": {
+    "pool1p": {
+      "id": "pool1p",
+      "sshAlias": "stor-01",
+      "ip": "192.0.2.15",
+      "user": "opsadmin",
+      "useSudo": true,
+      "mountRel": "pool1p",
+      "clientMount": "/pool/pool1p",
+      "label": "Pool-1P",
+      "sharedKey": "pool1p",
+      "poolRole": "hot_scratch",
+      "guidance": "High-IOPS hot workspace",
+      "readOnly": false
+    },
+    "pool2p": {
+      "id": "pool2p",
+      "sshAlias": "stor-01",
+      "ip": "192.0.2.15",
+      "user": "opsadmin",
+      "useSudo": true,
+      "mountRel": "pool2p",
+      "clientMount": "/pool/pool2p",
+      "label": "Pool-2P",
+      "sharedKey": "pool2p",
+      "poolRole": "hot_project",
+      "guidance": "Shared project datasets",
+      "readOnly": false
+    },
+    "zfsPools": [
+      {
+        "id": "archive-z01",
+        "sshAlias": "stor-01",
+        "ip": "192.0.2.15",
+        "user": "opsadmin",
+        "clientMount": "/pool/archive-z01",
+        "label": "Archive-Z01",
+        "poolRole": "cold_archive",
+        "guidance": "Read-only ZFS cold archive",
+        "readOnly": true
+      }
+    ]
+  }
+}

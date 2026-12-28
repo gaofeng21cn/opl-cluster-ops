@@ -1,0 +1,365 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/cluster.v1.schema.json",
+  "title": "OPL Cluster Control-Plane Configuration Bus v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "clusterId",
+    "profile",
+    "brand",
+    "domain",
+    "enabledModules",
+    "controlPlane",
+    "edge",
+    "adapters",
+    "paths",
+    "policies"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "clusterId": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "S",
+        "M",
+        "L"
+      ]
+    },
+    "brand": {
+      "type": "object",
+      "required": [
+        "orgName",
+        "shortName"
+      ],
+      "properties": {
+        "orgName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parentName": {
+          "type": "string"
+        },
+        "shortName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stewardTitle": {
+          "type": "string"
+        },
+        "portalBaseUrl": {
+          "type": "string"
+        },
+        "portalUrl": {
+          "type": "string"
+        },
+        "docsUrl": {
+          "type": "string"
+        },
+        "costUrl": {
+          "type": "string"
+        },
+        "senderName": {
+          "type": "string"
+        },
+        "adminEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "digestEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "driftEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "domain": {
+      "type": "object",
+      "required": [
+        "internalDnsDomain"
+      ],
+      "properties": {
+        "publicHostname": {
+          "type": "string"
+        },
+        "internalDnsDomain": {
+          "type": "string",
+          "minLength": 3
+        },
+        "ldapBaseDn": {
+          "type": "string"
+        },
+        "llmBaseUrl": {
+          "type": "string"
+        },
+        "llmEndpoint": {
+          "type": "string"
+        },
+        "gatewayBaseUrl": {
+          "type": "string"
+        },
+        "llmModel": {
+          "type": "string"
+        }
+      }
+    },
+    "enabledModules": {
+      "type": "object",
+      "required": [
+        "telemetry",
+        "notify",
+        "governance",
+        "archive",
+        "edgeStack"
+      ],
+      "properties": {
+        "telemetry": {
+          "type": "boolean"
+        },
+        "notify": {
+          "type": "boolean"
+        },
+        "governance": {
+          "type": "boolean"
+        },
+        "archive": {
+          "type": "boolean"
+        },
+        "edgeStack": {
+          "type": "boolean"
+        }
+      }
+    },
+    "controlPlane": {
+      "type": "object",
+      "required": [
+        "mode",
+        "hosts",
+        "hostIps",
+        "remoteRepoDir",
+        "secretsDir"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "single",
+            "keepalived_ha"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hostIps": {
+          "type": "object"
+        },
+        "vip": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vipAlias": {
+          "type": "string"
+        },
+        "nic": {
+          "type": "string"
+        },
+        "remoteRepoDir": {
+          "type": "string",
+          "minLength": 2
+        },
+        "secretsDir": {
+          "type": "string",
+          "minLength": 2
+        },
+        "defaultSshUser": {
+          "type": "string"
+        },
+        "snapshotHttpPort": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": [
+        "host",
+        "ip",
+        "prometheusUrl",
+        "alertmanagerUrl"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ip": {
+          "type": "string",
+          "minLength": 3
+        },
+        "prometheusUrl": {
+          "type": "string",
+          "minLength": 5
+        },
+        "alertmanagerUrl": {
+          "type": "string",
+          "minLength": 5
+        },
+        "alertBridgeUrl": {
+          "type": "string"
+        },
+        "alertBridgePort": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "archiveSearchPort": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outboundProxyUrl": {
+          "type": "string"
+        }
+      }
+    },
+    "adapters": {
+      "type": "object",
+      "required": [
+        "storage",
+        "quota",
+        "identity",
+        "accelerators",
+        "controlPlaneSync"
+      ],
+      "properties": {
+        "storage": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "nfs",
+              "zfs",
+              "icfs",
+              "cephfs",
+              "lustre"
+            ]
+          }
+        },
+        "quota": {
+          "type": "string",
+          "enum": [
+            "none",
+            "zfs",
+            "icfs",
+            "ext4_xfs"
+          ]
+        },
+        "identity": {
+          "type": "string",
+          "enum": [
+            "local_unix",
+            "freeipa"
+          ]
+        },
+        "accelerators": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "nvidia",
+              "rocm",
+              "ppu",
+              "none"
+            ]
+          }
+        },
+        "controlPlaneSync": {
+          "type": "string",
+          "enum": [
+            "single",
+            "keepalived_ha"
+          ]
+        }
+      }
+    },
+    "storagePools": {
+      "type": "object"
+    },
+    "paths": {
+      "type": "object",
+      "required": [
+        "inventoryDir",
+        "policiesDir"
+      ],
+      "properties": {
+        "inventoryDir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "policiesDir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "overlaysDir": {
+          "type": "string"
+        },
+        "extensionsDir": {
+          "type": "string"
+        },
+        "archiveRoot": {
+          "type": "string"
+        },
+        "defaultContainerImage": {
+          "type": "string"
+        }
+      }
+    },
+    "policies": {
+      "type": "object",
+      "required": [
+        "notify",
+        "digest",
+        "governance",
+        "archive"
+      ],
+      "properties": {
+        "notify": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "governance": {
+          "type": "string",
+          "minLength": 1
+        },
+        "archive": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

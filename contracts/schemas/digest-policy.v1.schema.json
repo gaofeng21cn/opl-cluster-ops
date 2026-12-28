@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/digest-policy.v1.schema.json",
+  "title": "OPL Weekly/Monthly Digest Policy v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "backgroundWorkloadExemptions",
+    "ruleAdviceThresholds"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "branding": {
+      "type": "object"
+    },
+    "paths": {
+      "type": "object"
+    },
+    "precomputedAdvice": {
+      "type": "object"
+    },
+    "backgroundWorkloadExemptions": {
+      "type": "object",
+      "required": [
+        "opsBackgroundQos",
+        "excludedRoles"
+      ],
+      "properties": {
+        "opsBackgroundQos": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "excludedRoles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ruleAdviceThresholds": {
+      "type": "object"
+    },
+    "llmAdvice": {
+      "type": "object"
+    }
+  }
+}

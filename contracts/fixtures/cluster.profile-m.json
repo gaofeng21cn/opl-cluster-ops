@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "clusterId": "acme-hpc",
+  "profile": "M",
+  "brand": {
+    "orgName": "ACME Research Lab",
+    "parentName": "ACME Lab",
+    "shortName": "ACME-HPC",
+    "stewardTitle": "ACME Ops Steward",
+    "portalBaseUrl": "https://hpc.example.test",
+    "portalUrl": "https://hpc.example.test/ops-portal/",
+    "docsUrl": "https://hpc.example.test/docs/",
+    "costUrl": "https://hpc.example.test/cost/",
+    "senderName": "ACME Cluster Bot <ops@example.test>",
+    "adminEmails": [
+      "admin@example.test"
+    ],
+    "digestEmails": [
+      "pi@example.test"
+    ],
+    "driftEmails": []
+  },
+  "domain": {
+    "publicHostname": "hpc.example.test",
+    "internalDnsDomain": "cluster.example.test",
+    "ldapBaseDn": "dc=cluster,dc=example,dc=test",
+    "llmEndpoint": "http://llm.cluster.example.test:8001/v1/chat/completions",
+    "llmModel": "default-chat-model"
+  },
+  "enabledModules": {
+    "telemetry": true,
+    "notify": true,
+    "governance": true,
+    "archive": false,
+    "edgeStack": true
+  },
+  "controlPlane": {
+    "mode": "single",
+    "hosts": [
+      "ctrl-01"
+    ],
+    "hostIps": {
+      "ctrl-01": "192.0.2.10"
+    },
+    "vip": null,
+    "vipAlias": "",
+    "nic": "eth0",
+    "remoteRepoDir": "/srv/acme-hpc",
+    "secretsDir": "/srv/acme-hpc/secrets",
+    "defaultSshUser": "opsadmin",
+    "snapshotHttpPort": 8090
+  },
+  "edge": {
+    "host": "edge-01",
+    "ip": "192.0.2.20",
+    "prometheusUrl": "http://127.0.0.1:9090",
+    "alertmanagerUrl": "http://127.0.0.1:9093",
+    "alertBridgeUrl": "http://127.0.0.1:8095",
+    "alertBridgePort": 8095,
+    "archiveSearchPort": 8088,
+    "outboundProxyUrl": ""
+  },
+  "adapters": {
+    "storage": [
+      "nfs",
+      "zfs"
+    ],
+    "quota": "none",
+    "identity": "local_unix",
+    "accelerators": [
+      "nvidia"
+    ],
+    "controlPlaneSync": "single"
+  },
+  "storagePools": {
+    "work-primary": {
+      "mount": "/pool/work-primary",
+      "shortTitle": "Primary Work Pool",
+      "fullTitle": "Primary Shared Work Pool (250.0 TiB)",
+      "role": "warm_active",
+      "tier": "warm",
+      "readOnly": false,
+      "searchAliases": [
+        "primary work pool",
+        "/pool/work-primary"
+      ],
+      "coldQueryAliases": [
+        "work#1"
+      ],
+      "coldQueryTarget": "work-primary"
+    }
+  },
+  "paths": {
+    "inventoryDir": "inventory",
+    "policiesDir": "configs/policies",
+    "overlaysDir": "overlays",
+    "extensionsDir": "extensions",
+    "archiveRoot": "/pool/archive",
+    "defaultContainerImage": "/pool/shared/containers/alpine.sif"
+  },
+  "policies": {
+    "notify": "configs/policies/notify-policy.json",
+    "digest": "configs/policies/digest-policy.json",
+    "governance": "configs/policies/governance-policy.json",
+    "archive": "configs/policies/archive-policy.json"
+  }
+}

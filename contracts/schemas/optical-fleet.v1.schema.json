@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/optical-fleet.v1.schema.json",
+  "title": "OPL Optical Transceiver DOM & Error Baseline Contract v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "collectedAt",
+    "collectorHost",
+    "cadence",
+    "summary",
+    "actionQueue",
+    "switches",
+    "links"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "collectedAt": {
+      "type": "string",
+      "minLength": 10
+    },
+    "collectorHost": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cadence": {
+      "type": "object",
+      "required": [
+        "interval",
+        "scheduleLabel"
+      ]
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "switchesTotal",
+        "switchesDirectCount",
+        "switchesPeerMirrorCount",
+        "linksTotal",
+        "actionNowCount",
+        "cleanOrReplaceCount",
+        "watchCount",
+        "healthyCount",
+        "aocExemptCount",
+        "unacknowledgedActionCount",
+        "deltaCount",
+        "byMedia"
+      ]
+    },
+    "actionQueue": {
+      "type": "array"
+    },
+    "switches": {
+      "type": "array"
+    },
+    "links": {
+      "type": "array"
+    }
+  }
+}

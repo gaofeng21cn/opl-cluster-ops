@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "description": "Synthetic OIDC to POSIX identity map for offline self-tests",
+  "exactMappings": {
+    "admin01@example.test": "admin01",
+    "alice@example.test": "alice",
+    "bob@example.test": "bob",
+    "carol@example.test": "carol"
+  },
+  "allowBarePosixUsernames": true,
+  "minPosixUid": 2000
+}

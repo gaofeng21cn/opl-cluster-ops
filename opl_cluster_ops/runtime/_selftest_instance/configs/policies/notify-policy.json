@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "userAgent": "opl-cluster-ops-alert-bridge/0.2.0",
+  "barkGroup": "opl-demo-alerts",
+  "defaultDigestTitle": "OPL Demo Cluster Operations Digest",
+  "senderEmail": "noreply@cluster.local",
+  "adminRecipients": [
+    "admin01@example.test"
+  ],
+  "cooldownSec": 1800,
+  "activeNoticeTtlSec": 86400,
+  "userStateMaxEntries": 512,
+  "userStateMaxAgeSec": 604800,
+  "eventsMaxBytes": 5242880,
+  "watchdogForwardIntervalSec": 300,
+  "ignoredMemberNames": [
+    "root",
+    "nobody",
+    "slurm",
+    "munge",
+    "argo",
+    "shared"
+  ],
+  "inactiveMemberStates": [
+    "retired",
+    "locked",
+    "disabled"
+  ],
+  "ccOnSeverities": [
+    "critical"
+  ],
+  "memberDirectorySync": {
+    "excludedRoles": [
+      "ops_vendor"
+    ]
+  },
+  "memberNoticeRules": [
+    {
+      "id": "small_file",
+      "matchAlertNames": [
+        "IcfsSmallFileSpikeWarning",
+        "IcfsSmallFileSpikeCritical",
+        "IcfsMemberFilesRedZone"
+      ],
+      "subjectTemplate": "[{brand_short} {sev_zh}] 目录小文件提醒：{target_path}",
+      "intro": "共享并行存储检测到项目目录下散碎小文件数量较高，请协助排查并容器化归整。",
+      "commands": [
+        {
+          "cmd": "opl-files {target_path}",
+          "note": "一键定位小文件最多的子目录"
+        },
+        {
+          "cmd": "opl-pack <目录路径>",
+          "note": "无损打包为只读 SquashFS 容器"
+        },
+        {
+          "cmd": "export HF_HOME=/scratch/jobs/$USER/.cache/huggingface",
+          "note": "临时缓存优先放在 /scratch"
+        }
+      ]
+    }
+  ]
+}

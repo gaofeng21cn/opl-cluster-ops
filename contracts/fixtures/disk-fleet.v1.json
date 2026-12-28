@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "collectedAt": "2026-12-28T01:30:00Z",
+  "collectorHost": "ctrl-01.cluster.example.test",
+  "cadence": {
+    "interval": "weekly",
+    "scheduleLabel": "Weekly Monday Patrol",
+    "notifyMode": "on_action_or_delta"
+  },
+  "summary": {
+    "nodesTotal": 2,
+    "nodesScanned": 2,
+    "drivesTotal": 4,
+    "replaceNowCount": 0,
+    "replacePreventiveCount": 0,
+    "watchCount": 0,
+    "healthyCount": 4,
+    "unacknowledgedActionCount": 0,
+    "deltaCount": 0,
+    "byMedia": {
+      "hdd": 2,
+      "ssd": 0,
+      "nvme": 2
+    }
+  },
+  "actionQueue": [],
+  "nodes": [
+    {
+      "id": "gpu-node-01",
+      "rackId": "R1",
+      "uLabel": "U10-U13",
+      "scanOk": true,
+      "worstVerdict": "healthy",
+      "counts": {
+        "total": 2,
+        "replaceNow": 0,
+        "replacePreventive": 0,
+        "watch": 0,
+        "healthy": 2
+      },
+      "drives": [
+        {
+          "id": "gpu-node-01:nvme0",
+          "slot": "NVMe0",
+          "media": "NVMe",
+          "verdict": "healthy",
+          "verdictLabel": "Healthy",
+          "capacityBytes": 3840755982336,
+          "tempC": 36,
+          "wearPct": 2
+        },
+        {
+          "id": "gpu-node-01:nvme1",
+          "slot": "NVMe1",
+          "media": "NVMe",
+          "verdict": "healthy",
+          "verdictLabel": "Healthy",
+          "capacityBytes": 3840755982336,
+          "tempC": 37,
+          "wearPct": 2
+        }
+      ]
+    },
+    {
+      "id": "stor-zfs-01",
+      "rackId": "R2",
+      "uLabel": "U01-U04",
+      "scanOk": true,
+      "worstVerdict": "healthy",
+      "counts": {
+        "total": 2,
+        "replaceNow": 0,
+        "replacePreventive": 0,
+        "watch": 0,
+        "healthy": 2
+      },
+      "drives": [
+        {
+          "id": "stor-zfs-01:slot0",
+          "slot": "Slot 0",
+          "media": "HDD",
+          "verdict": "healthy",
+          "verdictLabel": "Healthy",
+          "capacityBytes": 18000207937536,
+          "tempC": 33
+        },
+        {
+          "id": "stor-zfs-01:slot1",
+          "slot": "Slot 1",
+          "media": "HDD",
+          "verdict": "healthy",
+          "verdictLabel": "Healthy",
+          "capacityBytes": 18000207937536,
+          "tempC": 34
+        }
+      ]
+    }
+  ]
+}

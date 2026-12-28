@@ -1,0 +1,11 @@
+---
+v2:
+  metadata:
+    title: "OPL Demo Slurm Cluster"
+  login:
+    host: "edge-01.cluster.example.test"
+  job:
+    adapter: "slurm"
+    cluster: "demo-cluster"
+    bin: "/usr/bin"
+    conf: "/etc/slurm/slurm.conf"

@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 1,
+  "clusterId": "demo-cluster",
+  "profile": "M",
+  "brand": {
+    "shortName": "OPL Demo",
+    "fullName": "OPL Demo Research Cluster",
+    "orgName": "Example Research Lab",
+    "portalTitle": "OPL Demo Cluster Portal",
+    "statusTitle": "OPL Demo Cluster Status",
+    "adminContactsLabel": "Cluster Operations Team (admin01@example.test)"
+  },
+  "domain": {
+    "publicHostname": "hpc.example.test",
+    "internalDnsDomain": "cluster.example.test",
+    "ldapBaseDn": "dc=cluster,dc=example,dc=test",
+    "llmBaseUrl": "http://192.0.2.12:8000/v1",
+    "llmEndpoint": "http://192.0.2.12:8000/v1/chat/completions",
+    "gatewayBaseUrl": "https://hpc.example.test",
+    "llmModel": "demo-instruct-v1"
+  },
+  "enabledModules": {
+    "telemetry": true,
+    "notify": true,
+    "governance": true,
+    "archive": true,
+    "edgeStack": true
+  },
+  "controlPlane": {
+    "mode": "single",
+    "hosts": [
+      "ctrl-01"
+    ],
+    "hostIps": {
+      "ctrl-01": "192.0.2.10"
+    },
+    "vip": "192.0.2.10",
+    "vipAlias": "ctrl-vip",
+    "collectorHostLabel": "ctrl-01",
+    "nic": "eno1",
+    "remoteRepoDir": "/opt/opl-cluster-ops",
+    "secretsDir": "/etc/opl-cluster-ops/secrets",
+    "collectorKeyPath": "/etc/opl-cluster-ops/secrets/id_ed25519",
+    "haSyncKeyPath": "/etc/opl-cluster-ops/secrets/id_ha_ed25519",
+    "defaultSshUser": "opsadmin",
+    "snapshotHttpPort": 9108
+  },
+  "edge": {
+    "host": "edge-01",
+    "sshLoginAlias": "edge-01",
+    "ip": "192.0.2.11",
+    "prometheusUrl": "http://192.0.2.11:9090",
+    "alertmanagerUrl": "http://192.0.2.11:9093",
+    "alertBridgePort": 19095,
+    "alertBridgeDigestUrl": "http://192.0.2.11:19095/digest",
+    "alertBridgeNotifyUserUrl": "http://192.0.2.11:19095/notify-user",
+    "archiveSearchPort": 8088,
+    "archiveBrowserPort": 8089,
+    "outboundProxyUrl": "",
+    "alertBridgeMemberDirPath": "/var/lib/opl-alert-bridge/member-directory.json",
+    "watchdogSourceId": "demo-cluster"
+  },
+  "adapters": {
+    "storage": [
+      "beegfs",
+      "zfs",
+      "nfs"
+    ],
+    "quota": "linux_xfs_zfs",
+    "identity": "freeipa",
+    "accelerators": [
+      "nvidia"
+    ],
+    "controlPlaneSync": "systemd"
+  },
+  "storagePools": {
+    "pool1p": {
+      "mount": "/pool/pool1p",
+      "shortTitle": "Pool #1 AI区",
+      "fullTitle": "Primary Parallel Hot Pool 1",
+      "role": "hot_scratch",
+      "tier": "hot",
+      "readOnly": false,
+      "searchAliases": [
+        "pool1p",
+        "/pool/pool1p",
+        "Pool #1",
+        "AI区"
+      ],
+      "coldQueryAliases": [
+        "pool1p"
+      ],
+      "coldQueryTarget": "stor-01"
+    },
+    "pool2p": {
+      "mount": "/pool/pool2p",
+      "shortTitle": "Pool #2 基因区",
+      "fullTitle": "Primary Parallel Hot Pool 2",
+      "role": "hot_project",
+      "tier": "hot",
+      "readOnly": false,
+      "searchAliases": [
+        "pool2p",
+        "/pool/pool2p",
+        "Pool #2",
+        "基因区"
+      ],
+      "coldQueryAliases": [
+        "pool2p"
+      ],
+      "coldQueryTarget": "stor-01"
+    },
+    "archive-z01": {
+      "mount": "/pool/archive-z01",
+      "shortTitle": "ZFS#1 冷归档",
+      "fullTitle": "Cold ZFS Archive Pool 01",
+      "role": "cold_archive",
+      "tier": "cold",
+      "readOnly": true,
+      "targetHost": "stor-01",
+      "searchAliases": [
+        "archive-z01",
+        "/pool/archive-z01",
+        "ZFS#1",
+        "冷归档"
+      ],
+      "coldQueryAliases": [
+        "archive-z01",
+        "ZFS#1"
+      ],
+      "coldQueryTarget": "stor-01"
+    }
+  },
+  "paths": {
+    "inventoryDir": "inventory",
+    "policiesDir": "configs/policies",
+    "overlaysDir": "configs/portal",
+    "extensionsDir": "extensions",
+    "managedAccountsFile": "inventory/managed-accounts.json",
+    "identityDirectoryFile": "inventory/identity-directory.json",
+    "archiveRoot": "/pool/archive-z01",
+    "catalogDir": "/var/lib/opl-archive-portal",
+    "defaultContainerImage": "registry.example.test/opl/base-runtime:latest"
+  },
+  "telemetry": {
+    "coreSwitchId": "sw-core-01",
+    "publicProjectDirs": [
+      "shared-benchmark",
+      "public-cohort"
+    ],
+    "oobSubnetPrefix": "198.51.100.",
+    "preemptibleQos": [
+      "ops_bg",
+      "collab_ext"
+    ]
+  },
+  "policies": {
+    "notify": "configs/policies/notify-policy.json",
+    "digest": "configs/policies/digest-policy.json",
+    "governance": "configs/policies/governance-policy.json",
+    "archive": "configs/policies/archive-policy.json"
+  }
+}

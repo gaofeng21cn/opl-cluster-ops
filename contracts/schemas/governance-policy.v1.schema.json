@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/governance-policy.v1.schema.json",
+  "title": "OPL Resource Governance Policy v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "gpuIdlePatrol",
+    "qosBoost",
+    "edgeLoginGuard"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "gpuIdlePatrol": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "idleMinutes",
+        "graceMinutes",
+        "utilThresholdRatio"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "idleMinutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "graceMinutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "utilThresholdRatio": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "qosBoost": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "defaultExpiryDays",
+        "reservedQos"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "defaultExpiryDays": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reservedQos": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "edgeLoginGuard": {
+      "type": "object"
+    },
+    "nhc": {
+      "type": "object"
+    },
+    "accountSync": {
+      "type": "object"
+    },
+    "storageQuotas": {
+      "type": "object"
+    },
+    "clusterNetwork": {
+      "type": "object"
+    },
+    "evictAutopurge": {
+      "type": "object"
+    },
+    "bmcSync": {
+      "type": "object"
+    }
+  }
+}

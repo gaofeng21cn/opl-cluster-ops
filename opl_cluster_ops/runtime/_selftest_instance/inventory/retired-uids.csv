@@ -1,0 +1,2 @@
+uid,username,retired_date,source_nodes,archive_path,sha256_manifest,operator,notes
+2099,former_demo_user,2026-06-01,cpu-node-01,/pool/archive-z01/former-users/former_demo_user.sqsh,0000000000000000000000000000000000000000000000000000000000000000,admin01,Synthetic retired UID fixture

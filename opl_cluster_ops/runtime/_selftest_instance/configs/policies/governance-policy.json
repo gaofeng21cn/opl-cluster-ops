@@ -1,0 +1,346 @@
+{
+  "schemaVersion": 1,
+  "gpuIdlePatrol": {
+    "enabled": true,
+    "stateDir": "/var/lib/opl-cluster-ops/gpu-idle-patrol",
+    "lockFile": "/var/lib/opl-cluster-ops/gpu-idle-patrol/patrol.lock",
+    "promTextfileOut": "/var/lib/node_exporter/textfile_collector/opl_gpu_idle.prom",
+    "gpuPartitions": [
+      "gpu-a100",
+      "gpu-dev"
+    ],
+    "idleMinutes": 30,
+    "graceMinutes": 60,
+    "utilThresholdRatio": 0.05,
+    "min30mSamples": 6,
+    "convergeHysteresisMinutes": 15,
+    "historyLimit": 200,
+    "interactiveDevJobRegex": "^dev-[A-Za-z0-9_-]{1,24}$",
+    "interactiveOodJobRegex": "^(?:ood-(?:jupyter|vscode|rstudio)|bc_opl_[A-Za-z0-9_-]+)$",
+    "exemptInferenceMetrics": [
+      "vllm:num_requests_running",
+      "sglang:num_running_reqs"
+    ]
+  },
+  "qosBoost": {
+    "enabled": true,
+    "stateDir": "/var/lib/opl-cluster-ops/qos-boost",
+    "lockFile": "/var/lib/opl-cluster-ops/qos-boost/boost.lock",
+    "historyLimit": 200,
+    "defaultExpiryDays": 7,
+    "reservedQos": [
+      "normal",
+      "admin",
+      "ops_bg",
+      "collab_ext"
+    ],
+    "collabExtPreemptParents": [
+      "normal"
+    ]
+  },
+  "edgeLoginGuard": {
+    "stateDir": "/var/lib/opl-cluster-ops/edge-login-guard",
+    "lockFile": "/var/lib/opl-cluster-ops/edge-login-guard/guard.lock",
+    "promTextfileOut": "/var/lib/node_exporter/textfile_collector/opl_edge_guard.prom",
+    "fallbackAdminUids": [
+      0,
+      2000
+    ],
+    "cpuTimeThresholdSec": 900,
+    "procTreeRssThresholdGib": 24,
+    "sliceAnonThresholdGib": 32,
+    "throttleDebounceSec": 120,
+    "throttleToKillSec": 600,
+    "recoverCleanSec": 300,
+    "throttleCpuQuota": "100%",
+    "normalCpuQuota": "400%",
+    "perUserSwapMax": "0",
+    "totalUserSwapMax": "0",
+    "sshdMaxStartups": "30:30:100",
+    "adminUids": [
+      0,
+      2000
+    ]
+  },
+  "nhc": {
+    "defaultPools": "/pool/pool1p,/pool/pool2p",
+    "neverResumeNodes": "",
+    "scratchDir": "/scratch",
+    "scratchMaxPct": 92
+  },
+  "onboardingCard": {
+    "ipaContainer": "freeipa-01",
+    "adminContactsLabel": "Cluster Operations Team (admin01@example.test)",
+    "joinedIpaHosts": [
+      "edge-01",
+      "gpu-node-01",
+      "gpu-node-02",
+      "cpu-node-01",
+      "stor-01"
+    ],
+    "legacyNotesOrder": []
+  },
+  "accountSync": {
+    "retiredUidsCsv": "inventory/retired-uids.csv",
+    "sliceLimitsFilename": "50-opl-account-tier.conf",
+    "givenFirstUsers": [],
+    "legacySshHosts": []
+  },
+  "bmcSync": {
+    "unifiedVaultFile": "/etc/opl-cluster-ops/secrets/bmc-vault.json",
+    "recoveredEnvFile": "/etc/opl-cluster-ops/secrets/bmc.env",
+    "remoteXlsxFile": "",
+    "localXlsxPath": "",
+    "oobSubnetPrefix": "198.51.100.",
+    "oobTunnelContainer": ""
+  },
+  "storageQuotas": {
+    "quotaHosts": [
+      "gpu-node-01",
+      "gpu-node-02",
+      "cpu-node-01",
+      "stor-01"
+    ],
+    "zfsHosts": [
+      "gpu-node-01"
+    ],
+    "proxyAddr": "192.0.2.11:7890",
+    "tiers": {
+      "admin": {
+        "home_soft_kib": 0,
+        "home_hard_kib": 0,
+        "scratch_soft": "0",
+        "scratch_hard": "0"
+      },
+      "internal": {
+        "home_soft_kib": 10485760,
+        "home_hard_kib": 15728640,
+        "scratch_soft": "1200g",
+        "scratch_hard": "1536g"
+      },
+      "collab_trusted": {
+        "home_soft_kib": 10485760,
+        "home_hard_kib": 15728640,
+        "scratch_soft": "1200g",
+        "scratch_hard": "1536g"
+      },
+      "collab_ext": {
+        "home_soft_kib": 5242880,
+        "home_hard_kib": 8388608,
+        "scratch_soft": "400g",
+        "scratch_hard": "512g"
+      }
+    },
+    "ttlDays": 7,
+    "ttlSchedule": "*-*-* 04:45:00"
+  },
+  "clusterNetwork": {
+    "hubPort": 3128,
+    "ociMirrorPort": 5001,
+    "llmApiIp": "192.0.2.12",
+    "dnsServers": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "pypiIndexUrl": "https://pypi.org/simple",
+    "pypiTrustedHost": "pypi.org",
+    "protectedExcludedHosts": [
+      "stor-ext-01"
+    ],
+    "managedNodes": [
+      {
+        "alias": "edge-01",
+        "ip": "192.0.2.11",
+        "legacy_ssh": false,
+        "bbr": true,
+        "high_speed": false,
+        "docker_restart_policy": "never_running",
+        "extra_names": [
+          "opl-net-hub"
+        ]
+      },
+      {
+        "alias": "ctrl-01",
+        "ip": "192.0.2.10",
+        "legacy_ssh": false,
+        "bbr": true,
+        "high_speed": true,
+        "docker_restart_policy": "never_running"
+      },
+      {
+        "alias": "gpu-node-01",
+        "ip": "192.0.2.12",
+        "legacy_ssh": false,
+        "bbr": true,
+        "high_speed": true,
+        "docker_restart_policy": "only_if_empty"
+      },
+      {
+        "alias": "gpu-node-02",
+        "ip": "192.0.2.13",
+        "legacy_ssh": false,
+        "bbr": true,
+        "high_speed": true,
+        "docker_restart_policy": "only_if_empty"
+      },
+      {
+        "alias": "cpu-node-01",
+        "ip": "192.0.2.14",
+        "legacy_ssh": false,
+        "bbr": true,
+        "high_speed": true,
+        "docker_restart_policy": "only_if_empty"
+      },
+      {
+        "alias": "stor-01",
+        "ip": "192.0.2.15",
+        "legacy_ssh": false,
+        "bbr": true,
+        "high_speed": true,
+        "docker_restart_policy": "only_if_empty"
+      }
+    ]
+  },
+  "evictAutopurge": {
+    "lockFile": "/var/lib/opl-cluster-ops/evict-autopurge.lock",
+    "logFile": "/var/lib/opl-cluster-ops/evict-autopurge.jsonl",
+    "logRotateBytes": 10485760,
+    "allowedToArchivePrefixes": [
+      "/pool/pool1p/to-archive/",
+      "/pool/pool2p/to-archive/"
+    ],
+    "allowedToArchivePurgingPrefixes": [
+      "/pool/pool1p/.opl_to_archive_purging/",
+      "/pool/pool2p/.opl_to_archive_purging/"
+    ],
+    "forbiddenPathSubstrings": [
+      "/rawdata/",
+      "/mnt/external-delivery"
+    ],
+    "cacheSpec": {
+      "name": "cache_reclaim_demo",
+      "src_host": "192.0.2.12",
+      "src_path": "/cache/reclaim_batch_01",
+      "purging_path": "/cache/.purging_reclaim_batch_01",
+      "purge_unit": "opl-purge-cache-demo.service",
+      "arch_host": "stor-01",
+      "arch_service": "opl-arch-cache-demo.service",
+      "required_ok": [
+        "/pool/archive-z01/abuse-reclaimed/batch01/DONE.alpha_seal.ok",
+        "/pool/archive-z01/abuse-reclaimed/batch01/DONE.beta_seal.ok"
+      ],
+      "edge_repro_dir": "/pool/pool1p/projects/shared-benchmark",
+      "edge_min_files": 100,
+      "edge_min_bytes": 1048576,
+      "purged_marker": "/pool/archive-z01/abuse-reclaimed/batch01/PURGED.cache_reclaim_demo.ok",
+      "purged_marker_dir": "/pool/archive-z01/abuse-reclaimed/batch01",
+      "batch2_service": "opl-arch-cache-demo.service",
+      "edge_host": "edge-01",
+      "min_repro_files": 100,
+      "min_repro_bytes": 1048576
+    },
+    "dellSpecs": [
+      {
+        "name": "d01_cold_evict",
+        "src_host": "192.0.2.14",
+        "src_path": "/data/evict_alpha",
+        "purging_path": "/data/.purging_evict_alpha",
+        "purge_unit": "opl-purge-d01.service",
+        "evict_service": "opl-evict-d01.service",
+        "arch_host": "stor-01",
+        "arch_path": "/pool/archive-z01/evicted/d01_cold_evict",
+        "data_subdir": "",
+        "purged_marker_name": "PURGED.d01.ok",
+        "privacy_0700": true,
+        "symlink_target": null,
+        "edge_check_path": null
+      },
+      {
+        "name": "d02_symlink_evict",
+        "src_host": "192.0.2.14",
+        "src_path": "/data/evict_beta",
+        "purging_path": "/data/.purging_evict_beta",
+        "purge_unit": "opl-purge-d02.service",
+        "evict_service": "opl-evict-d02.service",
+        "arch_host": "stor-01",
+        "arch_path": "/pool/archive-z01/evicted/d02_symlink_evict",
+        "data_subdir": "",
+        "purged_marker_name": "PURGED.d02.ok",
+        "privacy_0700": false,
+        "symlink_target": "/pool/pool2p/projects/alice/evict_beta",
+        "edge_check_path": "/pool/pool2p/projects/alice/evict_beta"
+      },
+      {
+        "name": "d03_open_evict",
+        "src_host": "192.0.2.14",
+        "src_path": "/data/evict_gamma",
+        "purging_path": "/data/.purging_evict_gamma",
+        "purge_unit": "opl-purge-d03.service",
+        "evict_service": "opl-evict-d03.service",
+        "arch_host": "stor-01",
+        "arch_path": "/pool/archive-z01/evicted/d03_open_evict",
+        "data_subdir": "",
+        "purged_marker_name": "PURGED.d03.ok",
+        "privacy_0700": false,
+        "symlink_target": null,
+        "edge_check_path": null
+      }
+    ],
+    "toArchiveSpecs": [
+      {
+        "name": "work1_to_archive_alpha",
+        "src_host": "192.0.2.11",
+        "src_path": "/pool/pool1p/to-archive/alpha_batch",
+        "purging_path": "/pool/pool1p/.opl_to_archive_purging/alpha_batch",
+        "purge_unit": "opl-purge-ta-alpha.service",
+        "arch_gates": [
+          {
+            "arch_host": "stor-01",
+            "required_ok": [
+              "/pool/archive-z01/paper/alpha/PACK_SUMMARY.ok"
+            ],
+            "inactive_services": [
+              "opl-archive-job-alpha.service"
+            ],
+            "privacy_0700_dirs": [
+              "/pool/archive-z01/paper/alpha"
+            ]
+          }
+        ],
+        "warm_required_paths": [
+          "/pool/pool1p/projects/alice/alpha_receipt.ok"
+        ],
+        "marker_arch_host": "stor-01",
+        "marker_dir": "/pool/archive-z01/paper/alpha",
+        "marker_name": "PURGED.ta_alpha.ok",
+        "marker_priv_0700": true
+      },
+      {
+        "name": "work2_to_archive_beta",
+        "src_host": "192.0.2.11",
+        "src_path": "/pool/pool2p/to-archive/beta_batch",
+        "purging_path": "/pool/pool2p/.opl_to_archive_purging/beta_batch",
+        "purge_unit": "opl-purge-ta-beta.service",
+        "arch_gates": [
+          {
+            "arch_host": "stor-01",
+            "required_ok": [
+              "/pool/archive-z01/paper/beta/PACK_SUMMARY.ok"
+            ],
+            "inactive_services": [
+              "opl-archive-job-beta.service"
+            ],
+            "privacy_0700_dirs": []
+          }
+        ],
+        "warm_required_paths": [
+          "/pool/pool2p/projects/bob/beta_receipt.ok"
+        ],
+        "marker_arch_host": "stor-01",
+        "marker_dir": "/pool/archive-z01/paper/beta",
+        "marker_name": "PURGED.ta_beta.ok",
+        "marker_priv_0700": false
+      }
+    ]
+  }
+}

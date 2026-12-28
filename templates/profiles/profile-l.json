@@ -1,0 +1,126 @@
+{
+  "adapters": {
+    "accelerators": [
+      "nvidia",
+      "rocm"
+    ],
+    "controlPlaneSync": "keepalived_ha",
+    "identity": "freeipa",
+    "quota": "zfs",
+    "storage": [
+      "nfs",
+      "zfs"
+    ]
+  },
+  "brand": {
+    "adminEmails": [
+      "admin@example.test"
+    ],
+    "costUrl": "https://hpc.example.test/cost/",
+    "digestEmails": [
+      "pi@example.test"
+    ],
+    "docsUrl": "https://hpc.example.test/docs/",
+    "driftEmails": [],
+    "orgName": "Example Profile L Cluster",
+    "parentName": "Example Profile L Cluster",
+    "portalBaseUrl": "https://hpc.example.test",
+    "portalUrl": "https://hpc.example.test/ops-portal/",
+    "senderName": "PROFILE-L-EXAMPLE Cluster Bot <ops@example.test>",
+    "shortName": "PROFILE-L-EXAMPLE",
+    "stewardTitle": "PROFILE-L-EXAMPLE Ops Steward"
+  },
+  "clusterId": "profile-l-example",
+  "controlPlane": {
+    "defaultSshUser": "opsadmin",
+    "hostIps": {
+      "ctrl-01": "192.0.2.10",
+      "ctrl-02": "192.0.2.11"
+    },
+    "hosts": [
+      "ctrl-01",
+      "ctrl-02"
+    ],
+    "mode": "keepalived_ha",
+    "nic": "eth0",
+    "remoteRepoDir": "/srv/profile-l-example",
+    "secretsDir": "/srv/profile-l-example/secrets",
+    "snapshotHttpPort": 8090,
+    "vip": "192.0.2.12",
+    "vipAlias": "ctrl-vip.cluster.example.test"
+  },
+  "domain": {
+    "internalDnsDomain": "cluster.example.test",
+    "ldapBaseDn": "dc=cluster,dc=example,dc=test",
+    "llmEndpoint": "http://llm.cluster.example.test:8001/v1/chat/completions",
+    "llmModel": "default-chat-model",
+    "publicHostname": "hpc.example.test"
+  },
+  "edge": {
+    "alertBridgePort": 8095,
+    "alertBridgeUrl": "http://127.0.0.1:8095",
+    "alertmanagerUrl": "http://127.0.0.1:9093",
+    "archiveSearchPort": 8088,
+    "host": "edge-01",
+    "ip": "192.0.2.20",
+    "outboundProxyUrl": "",
+    "prometheusUrl": "http://127.0.0.1:9090"
+  },
+  "enabledModules": {
+    "archive": true,
+    "edgeStack": true,
+    "governance": true,
+    "notify": true,
+    "telemetry": true
+  },
+  "paths": {
+    "archiveRoot": "/pool/archive",
+    "defaultContainerImage": "/pool/shared/containers/runtime-base.sif",
+    "extensionsDir": "extensions",
+    "inventoryDir": "inventory",
+    "overlaysDir": "overlays",
+    "policiesDir": "configs/policies"
+  },
+  "policies": {
+    "archive": "configs/policies/archive-policy.json",
+    "digest": "configs/policies/digest-policy.json",
+    "governance": "configs/policies/governance-policy.json",
+    "notify": "configs/policies/notify-policy.json"
+  },
+  "profile": "L",
+  "schemaVersion": 1,
+  "storagePools": {
+    "archive-cold": {
+      "coldQueryAliases": [
+        "arch#1"
+      ],
+      "coldQueryTarget": "archive-cold",
+      "fullTitle": "Immutable OpenZFS + SquashFS Archive Pool (500.0 TiB)",
+      "mount": "/pool/archive",
+      "readOnly": true,
+      "role": "cold_archive",
+      "searchAliases": [
+        "cold archive",
+        "/pool/archive"
+      ],
+      "shortTitle": "Cold ZFS Archive",
+      "tier": "cold"
+    },
+    "work-primary": {
+      "coldQueryAliases": [
+        "work#1"
+      ],
+      "coldQueryTarget": "archive-cold",
+      "fullTitle": "Primary Shared Work Pool (250.0 TiB)",
+      "mount": "/pool/work-primary",
+      "readOnly": false,
+      "role": "warm_active",
+      "searchAliases": [
+        "primary work pool",
+        "/pool/work-primary"
+      ],
+      "shortTitle": "Primary Work Pool",
+      "tier": "warm"
+    }
+  }
+}

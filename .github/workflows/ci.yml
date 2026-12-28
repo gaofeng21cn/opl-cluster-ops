@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: opl-cluster-ops-ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Zero-Disclosure public release & full git-history gate
+        run: |
+          python3 -I scripts/public-release-check.py --self-test
+          python3 -I scripts/public-release-check.py --check-git-history
+      - name: Verify zero third-party runtime dependencies (isolated python3 -I)
+        run: |
+          python3 -I -m unittest discover -s tests -p "test_*.py" -v
+          python3 -m venv --without-pip /tmp/opl-isolated-venv
+          /tmp/opl-isolated-venv/bin/python3 -c 'import pathlib, sysconfig; p = pathlib.Path(sysconfig.get_path("purelib")); p.mkdir(parents=True, exist_ok=True); (p / "opl_cluster_ops.pth").write_text(str(pathlib.Path.cwd().resolve()) + "\n")'
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops --version
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops --help
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops serve --help
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run --help
+      - name: Smoke test production runtime engines & Profile S / M / L offline lifecycle
+        run: |
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops serve alert-bridge --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops serve archive-portal --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run collect-compute --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run weekly-digest --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run gpu-idle-patrol --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run archive-ctl --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I - << 'PY'
+          import subprocess, sys, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory(prefix="opl_ci_profiles_") as td:
+              for prof in ("s", "m", "l"):
+                  inst = Path(td) / f"inst-{prof}"
+                  out = Path(td) / f"out-{prof}"
+                  subprocess.run([sys.executable, "-I", "-m", "opl_cluster_ops", "init", str(inst), "--profile", prof, "--cluster-id", f"demo-{prof}", "--brand", f"Demo {prof.upper()} Lab"], check=True)
+                  subprocess.run([sys.executable, "-I", "-m", "opl_cluster_ops", "validate", "--instance", str(inst)], check=True)
+                  subprocess.run([sys.executable, "-I", "-m", "opl_cluster_ops", "render", "--instance", str(inst), "--out", str(out)], check=True)
+                  subprocess.run([sys.executable, "-I", "-m", "opl_cluster_ops", "render", "--instance", str(inst), "--out", str(out), "--check"], check=True)
+                  subprocess.run([sys.executable, "-I", "-m", "opl_cluster_ops", "doctor", "--instance", str(inst), "--offline"], check=True)
+                  subprocess.run([sys.executable, "-I", "-m", "opl_cluster_ops", "sync", "--instance", str(inst), "--dry-run"], check=True)
+          print("ALL_PROFILES_AND_ENGINES_SMOKE_OK")
+          PY
+      - name: Check git whitespace cleanliness
+        run: git diff --check

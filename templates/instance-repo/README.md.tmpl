@@ -1,0 +1,19 @@
+# {{ORG_NAME}} — Declarative Cluster Instance (`{{CLUSTER_ID}}`)
+
+Private declarative instance repository for **{{ORG_NAME}}** (Profile `{{PROFILE}}`), driven by [`opl-cluster-ops`](https://github.com/gaofeng21cn/opl-cluster-ops).
+
+- Live Read-Only Ops Portal: {{PORTAL_URL}}
+- Authoritative Config Bus: `configs/cluster.json`
+- Policies: `configs/policies/{notify,digest,governance,archive}-policy.json`
+- Declarative Inventory: `inventory/{nodes,partitions,members}.json`
+- Site-Specific Private Extensions: `extensions/`
+
+## Standard Workflow
+
+```bash
+python3 scripts/check-no-secrets.py
+python3 -m opl_cluster_ops validate --instance .
+python3 -m opl_cluster_ops render --instance . --out ./.rendered
+python3 -m opl_cluster_ops render --instance . --out ./.rendered --check
+python3 -m opl_cluster_ops sync --instance . --dry-run
+```

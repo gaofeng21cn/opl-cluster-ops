@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/archive-policy.v1.schema.json",
+  "title": "OPL Cold Archive & Smallfile Policy v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "controller",
+    "portal",
+    "smallfileRemediation"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "controller": {
+      "type": "object",
+      "required": [
+        "maxPoolCapPct",
+        "degradedPoolsBlacklist",
+        "categories"
+      ],
+      "properties": {
+        "maxPoolCapPct": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99
+        },
+        "degradedPoolsBlacklist": {
+          "type": "object"
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "portal": {
+      "type": "object",
+      "required": [
+        "defaultPort",
+        "bundleCacheMax"
+      ],
+      "properties": {
+        "defaultPort": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "bundleCacheMax": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "smallfileRemediation": {
+      "type": "object"
+    }
+  }
+}

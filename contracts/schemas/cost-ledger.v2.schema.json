@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opl.example.test/schemas/cost-ledger.v2.schema.json",
+  "title": "OPL Cost Ledger Contract v2",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "collectedAt",
+    "collectorHost",
+    "domains",
+    "cloudCost",
+    "storageVolumes",
+    "userResources"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "collectedAt": {
+      "type": "string",
+      "minLength": 10
+    },
+    "collectorHost": {
+      "type": "string",
+      "minLength": 1
+    },
+    "domains": {
+      "type": "object",
+      "required": [
+        "ledger",
+        "storageFacts",
+        "tokenSync"
+      ],
+      "properties": {
+        "ledger": {
+          "$ref": "#/$defs/domainStatus"
+        },
+        "storageFacts": {
+          "$ref": "#/$defs/domainStatus"
+        },
+        "tokenSync": {
+          "$ref": "#/$defs/domainStatus"
+        }
+      }
+    },
+    "cloudCost": {
+      "type": "object",
+      "required": [
+        "currency",
+        "windows"
+      ]
+    },
+    "storageVolumes": {
+      "type": "array"
+    },
+    "userResources": {
+      "type": "array"
+    }
+  },
+  "$defs": {
+    "domainStatus": {
+      "type": "object",
+      "required": [
+        "status",
+        "collectedAt",
+        "staleAfterSec",
+        "error"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "stale",
+            "degraded",
+            "unavailable"
+          ]
+        },
+        "collectedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "staleAfterSec": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "error": {
+          "type": "string"
+        },
+        "ageSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1094,6 +1094,63 @@ def load_engine_lock(instance_root: Optional[Path] = None) -> Dict[str, Any]:
         return {}
 
 
+def _resolve_nodes_inventory(inst_root: Path, inv_dir: Path, cfg: Dict[str, Any]) -> Optional[Path]:
+    paths_cfg = cfg.get("paths", {}) if isinstance(cfg.get("paths"), dict) else {}
+    tel_paths = (
+        cfg.get("telemetry", {}).get("paths", {})
+        if isinstance(cfg.get("telemetry"), dict) and isinstance(cfg.get("telemetry", {}).get("paths"), dict)
+        else {}
+    )
+    candidates: List[Path] = []
+    if paths_cfg.get("nodesFile"):
+        candidates.append((inst_root / str(paths_cfg["nodesFile"])).resolve())
+    candidates.extend([inv_dir / "nodes.json", inv_dir / "compute-asset-metadata.json"])
+    if tel_paths.get("assetsLedgerCsv"):
+        candidates.append((inst_root / str(tel_paths["assetsLedgerCsv"])).resolve())
+    candidates.append(inv_dir / "assets-ledger.csv")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_members_inventory(inst_root: Path, inv_dir: Path, cfg: Dict[str, Any]) -> Optional[Path]:
+    paths_cfg = cfg.get("paths", {}) if isinstance(cfg.get("paths"), dict) else {}
+    candidates: List[Path] = []
+    if paths_cfg.get("membersFile"):
+        candidates.append((inst_root / str(paths_cfg["membersFile"])).resolve())
+    if paths_cfg.get("managedAccountsFile"):
+        candidates.append((inst_root / str(paths_cfg["managedAccountsFile"])).resolve())
+    candidates.extend([inv_dir / "members.json", inv_dir / "managed-accounts.json"])
+    if paths_cfg.get("identityDirectoryFile"):
+        candidates.append((inst_root / str(paths_cfg["identityDirectoryFile"])).resolve())
+    candidates.append(inv_dir / "identity-directory.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _validate_inventory_file(inv_file: Path, label: str, errors: List[str], checked_files: List[str]) -> None:
+    checked_files.append(str(inv_file))
+    suffix = inv_file.suffix.lower()
+    if suffix == ".csv":
+        try:
+            text = inv_file.read_text(encoding="utf-8")
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            if not lines or "," not in lines[0]:
+                errors.append(f"{inv_file.name}: expected non-empty CSV with header row")
+        except Exception as exc:
+            errors.append(f"{inv_file.name}: invalid CSV ({exc})")
+        return
+    try:
+        inv_obj = json.loads(inv_file.read_text(encoding="utf-8"))
+        if not isinstance(inv_obj, (dict, list)):
+            errors.append(f"{inv_file.name}: expected JSON object or array")
+    except Exception as exc:
+        errors.append(f"{inv_file.name}: invalid JSON ({exc})")
+
+
 def validate_instance_bundle(instance_dir: Union[str, Path]) -> Dict[str, Any]:
     """Validate cluster.json, all 4 policies, adapter rules, and inventory files in an instance directory."""
     inst_root, cfg_path = resolve_instance_paths(instance_dir)
@@ -1148,18 +1205,23 @@ def validate_instance_bundle(instance_dir: Union[str, Path]) -> Dict[str, Any]:
     if not inv_dir.is_dir():
         errors.append(f"Missing inventory directory: {inv_dir}")
     else:
-        for req_inv in ("nodes.json", "members.json"):
-            inv_file = inv_dir / req_inv
-            if not inv_file.is_file():
-                errors.append(f"Missing required inventory file: {inv_file}")
-            else:
-                checked_files.append(str(inv_file))
-                try:
-                    inv_obj = json.loads(inv_file.read_text(encoding="utf-8"))
-                    if not isinstance(inv_obj, (dict, list)):
-                        errors.append(f"{req_inv}: expected JSON object or array")
-                except Exception as exc:
-                    errors.append(f"{req_inv}: invalid JSON ({exc})")
+        nodes_inv = _resolve_nodes_inventory(inst_root, inv_dir, cfg)
+        if nodes_inv is None:
+            errors.append(
+                "Missing required nodes inventory file "
+                "(expected inventory/nodes.json or configured inventory metadata)"
+            )
+        else:
+            _validate_inventory_file(nodes_inv, "nodes", errors, checked_files)
+
+        members_inv = _resolve_members_inventory(inst_root, inv_dir, cfg)
+        if members_inv is None:
+            errors.append(
+                "Missing required members inventory file "
+                "(expected inventory/members.json or configured paths.managedAccountsFile)"
+            )
+        else:
+            _validate_inventory_file(members_inv, "members", errors, checked_files)
 
     return {
         "ok": len(errors) == 0,

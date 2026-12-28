@@ -22,7 +22,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-_REPO_SCRIPTS_DIR = Path(__file__).resolve().parents[3] / "scripts"
+_FILE_PARENTS = Path(__file__).resolve().parents
+_REPO_SCRIPTS_DIR = (_FILE_PARENTS[3] if len(_FILE_PARENTS) > 3 else _FILE_PARENTS[-1]) / "scripts"
 if _REPO_SCRIPTS_DIR.is_dir() and str(_REPO_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_REPO_SCRIPTS_DIR))
 

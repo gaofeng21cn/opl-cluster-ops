@@ -50,7 +50,7 @@ def _wait_http_ready(url: str, timeout_sec: float = 8.0) -> None:
 
 class TestV020RuntimeAndPortalCompat(unittest.TestCase):
     def test_version_and_complete_36_module_registry(self) -> None:
-        self.assertEqual(__version__, "0.2.5")
+        self.assertEqual(__version__, "0.2.6")
         self.assertEqual(len(SERVE_REGISTRY), 2)
         self.assertEqual(len(RUN_REGISTRY), 32)
         self.assertEqual(len(LIB_REGISTRY), 2)
@@ -157,7 +157,11 @@ class TestV020RuntimeAndPortalCompat(unittest.TestCase):
                 hc.close()
             finally:
                 proc_arch.terminate()
-                proc_arch.wait(timeout=5)
+                try:
+                    proc_arch.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc_arch.kill()
+                    proc_arch.communicate(timeout=5)
 
             ab_http_port = _allocate_free_port()
             ab_syslog_port = _allocate_free_port()
@@ -195,7 +199,11 @@ class TestV020RuntimeAndPortalCompat(unittest.TestCase):
                     self.assertEqual(r_rec.status, 200)
             finally:
                 proc_ab.terminate()
-                proc_ab.wait(timeout=5)
+                try:
+                    proc_ab.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc_ab.kill()
+                    proc_ab.communicate(timeout=5)
 
     def test_systemd_unit_pairing_and_real_execstart_across_profiles(self) -> None:
         with tempfile.TemporaryDirectory(prefix="opl_v020_sysd_") as td:

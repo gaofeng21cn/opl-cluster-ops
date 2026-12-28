@@ -301,6 +301,54 @@ class TestV021Parameterization(unittest.TestCase):
                 )
                 self.assertIn("state_prefix=acmelab", ha_proc.stdout)
 
+    def test_flexible_inventory_resolution_in_validate_doctor_and_sync(self) -> None:
+        from opl_cluster_ops.__main__ import main as cli_main
+
+        with tempfile.TemporaryDirectory(prefix="opl_v026_inv_") as td:
+            inst = Path(td) / "inst-alt"
+            self.assertEqual(
+                cli_main(
+                    [
+                        "init",
+                        str(inst),
+                        "--profile",
+                        "M",
+                        "--cluster-id",
+                        "alt-inv",
+                        "--brand",
+                        "ACME Alt Inventory",
+                        "--hostname",
+                        "alt.example.test",
+                    ]
+                ),
+                0,
+            )
+            # Replace default nodes.json / members.json with configured alternative inventory files
+            (inst / "inventory" / "nodes.json").unlink()
+            (inst / "inventory" / "members.json").unlink()
+            (inst / "inventory" / "compute-asset-metadata.json").write_text(
+                json.dumps({"gpu-node-01": {"role": "gpu", "ip": "192.0.2.31"}}),
+                encoding="utf-8",
+            )
+            (inst / "inventory" / "managed-accounts.json").write_text(
+                json.dumps([{"username": "alice", "uid": 2001, "email": "alice@example.test"}]),
+                encoding="utf-8",
+            )
+            cfg_path = inst / "configs" / "cluster.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("paths", {})["managedAccountsFile"] = "inventory/managed-accounts.json"
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            self.assertEqual(cli_main(["validate", "--instance", str(inst)]), 0)
+            self.assertEqual(cli_main(["doctor", "--offline", "--instance", str(inst)]), 0)
+            self.assertEqual(cli_main(["sync", "--dry-run", "--instance", str(inst)]), 0)
+
+            # Removing both nodes and members alternatives must still fail validation cleanly
+            (inst / "inventory" / "compute-asset-metadata.json").unlink()
+            (inst / "inventory" / "managed-accounts.json").unlink()
+            self.assertEqual(cli_main(["validate", "--instance", str(inst)]), 1)
+            self.assertEqual(cli_main(["doctor", "--offline", "--instance", str(inst)]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

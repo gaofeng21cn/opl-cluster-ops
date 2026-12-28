@@ -124,9 +124,9 @@ import sys
 NODE_ID = sys.argv[1] if len(sys.argv) > 1 else ""
 SKIP_DEVS = set((sys.argv[2] if len(sys.argv) > 2 else "").split(",")) - {""}
 STORCLI_TARGET = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else ("/c0/eall/sall" if NODE_ID == "stor-zfs-01" else "/call/eall/sall")
-_LVM_KEYWORDS = tuple(k for k in (os.environ.get("OPL_DF_LVM_KEYWORDS", "ceph,dfs,osd").lower().split(",")) if k)
-_STOR_NODE_PREFIXES = tuple(p for p in (os.environ.get("OPL_DF_STOR_PREFIXES", "stor-dfs").split(",")) if p)
-_EXTRA_BMC_USERS = tuple(u for u in (os.environ.get("OPL_DF_EXTRA_BMC_USERS", "").split(",")) if u)
+_LVM_KEYWORDS = tuple(k for k in ((sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "ceph,dfs,osd").lower().split(",")) if k)
+_STOR_NODE_PREFIXES = tuple(p for p in ((sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else "stor-dfs").split(",")) if p)
+_EXTRA_BMC_USERS = tuple(u for u in ((sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "").split(",")) if u)
 
 def which(cmd):
     for p in ("/usr/sbin", "/sbin", "/usr/bin", "/bin", "/opt/MegaRAID/storcli", "/usr/local/sbin", "/usr/local/bin"):
@@ -1098,22 +1098,17 @@ def probe_one_host_ssh(
     prot_skip = [d["device"].replace("/dev/", "") for d in PROTECTED_OFFLINE_DRIVES.get(nid, [])]
     skip_arg = ",".join(sorted(set(cfg_skip) | set(prot_skip)))
     storcli_target = str(STORCLI_TARGET_OVERRIDES.get(nid) or "/call/eall/sall")
-    os.environ["OPL_DF_LVM_KEYWORDS"] = ",".join(LVM_OSD_KEYWORDS)
-    os.environ["OPL_DF_STOR_PREFIXES"] = ",".join(STORAGE_NODE_PREFIXES)
-    os.environ["OPL_DF_EXTRA_BMC_USERS"] = ",".join(EXTRA_BMC_FALLBACK_USERS)
+    lvm_kw_arg = ",".join(LVM_OSD_KEYWORDS)
+    stor_pfx_arg = ",".join(STORAGE_NODE_PREFIXES)
+    bmc_users_arg = ",".join(EXTRA_BMC_FALLBACK_USERS)
 
     if ip in local_ips or nid == os.uname().nodename.split(".")[0]:
         rc, out_s, err_s = _exec_probe_argv(
-            [sys.executable, "-c", REMOTE_PROBE_PY, nid, skip_arg, storcli_target],
+            [sys.executable, "-c", REMOTE_PROBE_PY, nid, skip_arg, storcli_target, lvm_kw_arg, stor_pfx_arg, bmc_users_arg],
             is_ssh=False,
             timeout_sec=timeout_sec,
         )
     else:
-        env_prefix = (
-            f"OPL_DF_LVM_KEYWORDS={shlex.quote(','.join(LVM_OSD_KEYWORDS))} "
-            f"OPL_DF_STOR_PREFIXES={shlex.quote(','.join(STORAGE_NODE_PREFIXES))} "
-            f"OPL_DF_EXTRA_BMC_USERS={shlex.quote(','.join(EXTRA_BMC_FALLBACK_USERS))} "
-        )
         base_ssh = [
             "ssh",
             "-o",
@@ -1131,13 +1126,19 @@ def probe_one_host_ssh(
             base_ssh.extend(["-i", str(identity_file)])
 
         if nid in SUDO_SSH_HOSTS:
-            argv = base_ssh + [f"{DEFAULT_SSH_USER}@{ip}", f"sudo -n {env_prefix}python3 - {nid} '{skip_arg}' '{storcli_target}'"]
+            argv = base_ssh + [
+                f"{DEFAULT_SSH_USER}@{ip}",
+                f"sudo -n python3 - {shlex.quote(nid)} {shlex.quote(skip_arg)} {shlex.quote(storcli_target)} {shlex.quote(lvm_kw_arg)} {shlex.quote(stor_pfx_arg)} {shlex.quote(bmc_users_arg)}",
+            ]
             rc, out_s, err_s = _exec_probe_argv(argv, is_ssh=True, timeout_sec=timeout_sec)
         else:
-            argv = base_ssh + [f"root@{ip}", f"{env_prefix}python3 - {nid} '{skip_arg}' '{storcli_target}'"]
+            argv = base_ssh + [f"root@{ip}", "python3", "-", nid, skip_arg, storcli_target, lvm_kw_arg, stor_pfx_arg, bmc_users_arg]
             rc, out_s, err_s = _exec_probe_argv(argv, is_ssh=True, timeout_sec=timeout_sec)
             if rc == 255 and DEFAULT_SSH_USER != "root":
-                argv_fb = base_ssh + [f"{DEFAULT_SSH_USER}@{ip}", f"sudo -n {env_prefix}python3 - {nid} '{skip_arg}' '{storcli_target}'"]
+                argv_fb = base_ssh + [
+                    f"{DEFAULT_SSH_USER}@{ip}",
+                    f"sudo -n python3 - {shlex.quote(nid)} {shlex.quote(skip_arg)} {shlex.quote(storcli_target)} {shlex.quote(lvm_kw_arg)} {shlex.quote(stor_pfx_arg)} {shlex.quote(bmc_users_arg)}",
+                ]
                 rc, out_s, err_s = _exec_probe_argv(argv_fb, is_ssh=True, timeout_sec=timeout_sec)
 
     if rc != 0 or "{" not in out_s:

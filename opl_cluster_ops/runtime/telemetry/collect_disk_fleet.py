@@ -522,7 +522,7 @@ def build_bmc_credential_candidates(
     if u_user and u_pass:
         cands.append((u_user, u_pass))
     if u_pass:
-        for alt in ("root", "ADMIN", "admin", *_EXTRA_BMC_USERS):
+        for alt in ("root", "ADMIN", "admin", *EXTRA_BMC_FALLBACK_USERS):
             if alt != u_user:
                 cands.append((alt, u_pass))
     return cands

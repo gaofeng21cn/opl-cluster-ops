@@ -104,7 +104,8 @@ KNOWN_DAC_NODES = frozenset((((_CLUSTER_CFG.get("telemetry") or {}).get("optical
 # Known scheduled on-site optical cleaning / fiber-patching items tracked in docs/hardware-rma-list.md.
 # Verdict severity is still computed dynamically from live telemetry; acknowledgment suppresses duplicate
 # weekly alert spam unless week-over-week attenuation drops further (>=1.5 dB) or CRC errors increment.
-KNOWN_OPTICAL_ANNOTATIONS: Dict[str, Dict[str, Any]] = dict((((_CLUSTER_CFG.get("telemetry") or {}).get("opticalFleet") or {}).get("knownAnnotations")) or {})
+_opt_fl_cfg = ((_CLUSTER_CFG.get("telemetry") or {}).get("opticalFleet") or {})
+KNOWN_OPTICAL_ANNOTATIONS: Dict[str, Dict[str, Any]] = dict(_opt_fl_cfg.get("knownOpticalAnnotations") or _opt_fl_cfg.get("knownAnnotations") or {})
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 _PORT_PREFIX_RE = re.compile(

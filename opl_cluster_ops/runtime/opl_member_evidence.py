@@ -120,7 +120,7 @@ def aggregate_sacct_text(
 ) -> Dict[str, Dict[str, Any]]:
     """按用户聚合 sacct 明细（含父作业与 batch MaxRSS 合并，兼容 11 列旧格式与 14 列含 Account/QOS/TimelimitRaw 格式）。"""
     bg_qos_set = OPS_BG_QOS_SET if ops_bg_qos is None else frozenset(ops_bg_qos)
-    bg_break_key = "ops_bg" if "ops_bg" in bg_qos_set else "ops_bg"
+    bg_break_key = next(iter(sorted(bg_qos_set)), "ops_bg")
     jobs: Dict[str, Dict[str, Any]] = {}
     maxrss_by_base: Dict[str, float] = defaultdict(float)
 

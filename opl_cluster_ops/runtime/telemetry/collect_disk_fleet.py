@@ -105,6 +105,10 @@ PROTECTED_OFFLINE_DRIVES: Dict[str, List[Dict[str, Any]]] = dict((((_CLUSTER_CFG
 
 # Storage hosts authenticating via unified default SSH user + passwordless `sudo -n`.
 SUDO_SSH_HOSTS: Set[str] = {str(h).strip() for h in (_TELEM_CFG.get("sudoSshHosts") or []) if str(h).strip()}
+_DISK_FLEET_CFG: Dict[str, Any] = dict((_TELEM_CFG.get("diskFleet") or {})) if isinstance(_TELEM_CFG.get("diskFleet"), dict) else {}
+STORAGE_NODE_PREFIXES: Tuple[str, ...] = tuple(str(x).strip() for x in (_DISK_FLEET_CFG.get("storageNodePrefixes") or ["stor-dfs"]) if str(x).strip()) or ("stor-dfs",)
+LVM_OSD_KEYWORDS: Tuple[str, ...] = tuple(str(x).strip().lower() for x in (_DISK_FLEET_CFG.get("lvmKeywords") or ["ceph", "dfs", "osd"]) if str(x).strip()) or ("ceph", "dfs", "osd")
+EXTRA_BMC_FALLBACK_USERS: Tuple[str, ...] = tuple(str(x).strip() for x in (_DISK_FLEET_CFG.get("extraBmcFallbackUsers") or []) if str(x).strip())
 
 
 # Single-pass remote probe script (strictly Python 3.6 compatible for KOS 5.8 / Ubuntu 20.04 / 22.04 / 24.04).
@@ -120,6 +124,9 @@ import sys
 NODE_ID = sys.argv[1] if len(sys.argv) > 1 else ""
 SKIP_DEVS = set((sys.argv[2] if len(sys.argv) > 2 else "").split(",")) - {""}
 STORCLI_TARGET = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else ("/c0/eall/sall" if NODE_ID == "stor-zfs-01" else "/call/eall/sall")
+_LVM_KEYWORDS = tuple(k for k in (os.environ.get("OPL_DF_LVM_KEYWORDS", "ceph,dfs,osd").lower().split(",")) if k)
+_STOR_NODE_PREFIXES = tuple(p for p in (os.environ.get("OPL_DF_STOR_PREFIXES", "stor-dfs").split(",")) if p)
+_EXTRA_BMC_USERS = tuple(u for u in (os.environ.get("OPL_DF_EXTRA_BMC_USERS", "").split(",")) if u)
 
 def which(cmd):
     for p in ("/usr/sbin", "/sbin", "/usr/bin", "/bin", "/opt/MegaRAID/storcli", "/usr/local/sbin", "/usr/local/bin"):
@@ -195,8 +202,8 @@ def flatten_mounts(dev_node):
             ch_name = str(ch.get("name") or "")
             if ch_type.startswith("raid") and ch_name:
                 mounts.append("MD:" + ch_name)
-            elif ch_type == "lvm" and any(k in ch_name.lower() for k in ("ceph", "dfs", "osd")):
-                mounts.append("dfs OSD")
+            elif ch_type == "lvm" and any(k in ch_name.lower() for k in _LVM_KEYWORDS):
+                mounts.append("DFS OSD")
             mounts.extend(flatten_mounts(ch))
     return mounts
 
@@ -363,7 +370,7 @@ for b in blocks:
         role_parts.append(zpool_map[name]["role"])
     if mounts:
         role_parts.append(", ".join(sorted(set(mounts))[:2]))
-    if not role_parts and NODE_ID.startswith("stor-dfs"):
+    if not role_parts and NODE_ID.startswith(_STOR_NODE_PREFIXES):
         if name.startswith("nvme"):
             role_parts.append("dfs NVMe 元数据/加速盘")
         else:
@@ -515,7 +522,7 @@ def build_bmc_credential_candidates(
     if u_user and u_pass:
         cands.append((u_user, u_pass))
     if u_pass:
-        for alt in ("root", "ADMIN", "admin"):
+        for alt in ("root", "ADMIN", "admin", *_EXTRA_BMC_USERS):
             if alt != u_user:
                 cands.append((alt, u_pass))
     return cands
@@ -1091,6 +1098,9 @@ def probe_one_host_ssh(
     prot_skip = [d["device"].replace("/dev/", "") for d in PROTECTED_OFFLINE_DRIVES.get(nid, [])]
     skip_arg = ",".join(sorted(set(cfg_skip) | set(prot_skip)))
     storcli_target = str(STORCLI_TARGET_OVERRIDES.get(nid) or "/call/eall/sall")
+    os.environ["OPL_DF_LVM_KEYWORDS"] = ",".join(LVM_OSD_KEYWORDS)
+    os.environ["OPL_DF_STOR_PREFIXES"] = ",".join(STORAGE_NODE_PREFIXES)
+    os.environ["OPL_DF_EXTRA_BMC_USERS"] = ",".join(EXTRA_BMC_FALLBACK_USERS)
 
     if ip in local_ips or nid == os.uname().nodename.split(".")[0]:
         rc, out_s, err_s = _exec_probe_argv(
@@ -1099,6 +1109,11 @@ def probe_one_host_ssh(
             timeout_sec=timeout_sec,
         )
     else:
+        env_prefix = (
+            f"OPL_DF_LVM_KEYWORDS={shlex.quote(','.join(LVM_OSD_KEYWORDS))} "
+            f"OPL_DF_STOR_PREFIXES={shlex.quote(','.join(STORAGE_NODE_PREFIXES))} "
+            f"OPL_DF_EXTRA_BMC_USERS={shlex.quote(','.join(EXTRA_BMC_FALLBACK_USERS))} "
+        )
         base_ssh = [
             "ssh",
             "-o",
@@ -1116,13 +1131,13 @@ def probe_one_host_ssh(
             base_ssh.extend(["-i", str(identity_file)])
 
         if nid in SUDO_SSH_HOSTS:
-            argv = base_ssh + [f"{DEFAULT_SSH_USER}@{ip}", f"sudo -n python3 - {nid} '{skip_arg}' '{storcli_target}'"]
+            argv = base_ssh + [f"{DEFAULT_SSH_USER}@{ip}", f"sudo -n {env_prefix}python3 - {nid} '{skip_arg}' '{storcli_target}'"]
             rc, out_s, err_s = _exec_probe_argv(argv, is_ssh=True, timeout_sec=timeout_sec)
         else:
-            argv = base_ssh + [f"root@{ip}", "python3", "-", nid, skip_arg, storcli_target]
+            argv = base_ssh + [f"root@{ip}", f"{env_prefix}python3 - {nid} '{skip_arg}' '{storcli_target}'"]
             rc, out_s, err_s = _exec_probe_argv(argv, is_ssh=True, timeout_sec=timeout_sec)
             if rc == 255 and DEFAULT_SSH_USER != "root":
-                argv_fb = base_ssh + [f"{DEFAULT_SSH_USER}@{ip}", f"sudo -n python3 - {nid} '{skip_arg}' '{storcli_target}'"]
+                argv_fb = base_ssh + [f"{DEFAULT_SSH_USER}@{ip}", f"sudo -n {env_prefix}python3 - {nid} '{skip_arg}' '{storcli_target}'"]
                 rc, out_s, err_s = _exec_probe_argv(argv_fb, is_ssh=True, timeout_sec=timeout_sec)
 
     if rc != 0 or "{" not in out_s:

@@ -42,6 +42,7 @@ REMOTE_ARCHIVE_BIN: str = "/usr/local/sbin/opl-archive.py"
 ARCHIVE_LOG_DIR: str = "/var/log/opl-archive"
 MAX_POOL_CAP_PCT: int = 85
 ZFS_POOL_CANDIDATES: Tuple[str, ...] = ("dg1", "dg2", "dg3", "dg4", "dg5")
+EXTRA_UNIT_GLOBS: Tuple[str, ...] = ("mig-*",)
 DEGRADED_POOLS_BLACKLIST: Dict[str, Set[str]] = {}
 HOST_MAP: Dict[str, Dict[str, Any]] = {}
 CATEGORIES: List[str] = []
@@ -52,7 +53,7 @@ def reload_runtime_config(config_path: Optional[str | Path] = None) -> Dict[str,
     """从 cluster.json 与 archive-policy.json 加载归档控制器拓扑与选池策略。"""
     global ARCHIVE_HOSTS, EXTRA_HOSTS, POOL_HOSTS, DEFAULT_PORTAL_HOST
     global PORTAL_INDEX_SERVICE, COLLECTOR_KEY, UNIT_PREFIX, JOB_SCRIPT_PREFIX
-    global REMOTE_ARCHIVE_BIN, ARCHIVE_LOG_DIR, MAX_POOL_CAP_PCT, ZFS_POOL_CANDIDATES
+    global REMOTE_ARCHIVE_BIN, ARCHIVE_LOG_DIR, MAX_POOL_CAP_PCT, ZFS_POOL_CANDIDATES, EXTRA_UNIT_GLOBS
     global DEGRADED_POOLS_BLACKLIST, HOST_MAP, CATEGORIES, CATEGORY_POOL_POLICY
 
     cluster_cfg = load_cluster_config(config_path)
@@ -76,6 +77,9 @@ def reload_runtime_config(config_path: Optional[str | Path] = None) -> Dict[str,
     ZFS_POOL_CANDIDATES = tuple(
         str(p) for p in (ctrl_pol.get("zfsPoolCandidates") or ("dg1", "dg2", "dg3", "dg4", "dg5")) if str(p).strip()
     )
+    EXTRA_UNIT_GLOBS = tuple(
+        str(g) for g in (ctrl_pol.get("extraUnitGlobs") or ("mig-*",)) if str(g).strip()
+    ) or ("mig-*",)
     raw_bl = ctrl_pol.get("degradedPoolsBlacklist") or {}
     DEGRADED_POOLS_BLACKLIST = {
         str(h): {str(p) for p in (ps or []) if str(p).strip()}
@@ -112,6 +116,7 @@ def _build_status_remote_script() -> str:
     pools_arg = " ".join(shlex.quote(p) for p in ZFS_POOL_CANDIDATES)
     unit_glob = shlex.quote(f"{UNIT_PREFIX}*")
     log_glob = f"{ARCHIVE_LOG_DIR}/*.log"
+    extra_globs = " ".join(shlex.quote(str(g)) for g in EXTRA_UNIT_GLOBS if str(g).strip())
     return (
         "\nset +e\n"
         'echo "HOST=$(hostname)"\n'
@@ -121,7 +126,7 @@ def _build_status_remote_script() -> str:
         f"  zfs get -H -o name,value compression,recordsize,compressratio,used,available,readonly {pools_arg} 2>/dev/null | paste - - - - - - | awk '{{print $1, \"comp=\" $2, \"rec=\" $4, \"ratio=\" $6, \"used=\" $8, \"avail=\" $10, \"ro=\" $12}}'\n"
         "fi\n"
         'echo "--- SYSTEMD ---"\n'
-        f"systemctl list-units --all {unit_glob} 'mig-*' --no-legend --no-pager 2>/dev/null | awk '{{print $1 \"|\" $3 \"|\" $4}}'\n"
+        f"systemctl list-units --all {unit_glob} {extra_globs} --no-legend --no-pager 2>/dev/null | awk '{{print $1 \"|\" $3 \"|\" $4}}'\n"
         'echo "--- TMUX ---"\n'
         'tmux ls 2>/dev/null || echo "none"\n'
         'echo "--- LOGTAILS ---"\n'

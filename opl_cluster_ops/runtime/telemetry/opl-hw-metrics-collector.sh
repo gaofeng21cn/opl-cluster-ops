@@ -41,13 +41,31 @@ done
 
 PY_BIN="$(command -v python3 || command -v python || true)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -z "${OPL_STORCLI_TARGET_OVERRIDES_JSON:-}" ] && [ -f "${SCRIPT_DIR}/opl_cluster_config.py" ] && [ -n "${PY_BIN}" ]; then
-  OPL_STORCLI_TARGET_OVERRIDES_JSON="$("${PY_BIN}" "${SCRIPT_DIR}/opl_cluster_config.py" --get telemetry.hardwareSafety.storcliTargetOverrides --print-json 2>/dev/null || true)"
+CFG_LOADER=""
+for _cand_cfg in "${OPL_CLUSTER_CONFIG_BIN:-}" "${SCRIPT_DIR}/opl_cluster_config.py" "${SCRIPT_DIR}/../opl_cluster_config.py" "/usr/local/sbin/opl_cluster_config.py"; do
+  if [ -n "${_cand_cfg}" ] && [ -f "${_cand_cfg}" ]; then
+    CFG_LOADER="${_cand_cfg}"
+    break
+  fi
+done
+if [ -z "${OPL_STORCLI_TARGET_OVERRIDES_JSON:-}" ] && [ -n "${CFG_LOADER}" ] && [ -n "${PY_BIN}" ]; then
+  OPL_STORCLI_TARGET_OVERRIDES_JSON="$("${PY_BIN}" "${CFG_LOADER}" --get telemetry.hardwareSafety.storcliTargetOverrides --print-json 2>/dev/null || true)"
 fi
-if [ -z "${OPL_SMART_SKIP_DEVICES_JSON:-}" ] && [ -f "${SCRIPT_DIR}/opl_cluster_config.py" ] && [ -n "${PY_BIN}" ]; then
-  OPL_SMART_SKIP_DEVICES_JSON="$("${PY_BIN}" "${SCRIPT_DIR}/opl_cluster_config.py" --get telemetry.hardwareSafety.smartSkipDevices --print-json 2>/dev/null || true)"
+if [ -z "${OPL_SMART_SKIP_DEVICES_JSON:-}" ] && [ -n "${CFG_LOADER}" ] && [ -n "${PY_BIN}" ]; then
+  OPL_SMART_SKIP_DEVICES_JSON="$("${PY_BIN}" "${CFG_LOADER}" --get telemetry.hardwareSafety.smartSkipDevices --print-json 2>/dev/null || true)"
 fi
-export OPL_STORCLI_TARGET_OVERRIDES_JSON OPL_SMART_SKIP_DEVICES_JSON
+_HW_FS_CMD="${OPL_HW_FS_CMD:-}"
+_HW_FS_MODE="${OPL_HW_FS_MODE:-}"
+_HW_FS_PREFIX="${OPL_HW_FS_PREFIX:-}"
+if [ -n "${CFG_LOADER}" ] && [ -n "${PY_BIN}" ]; then
+  [ -n "${_HW_FS_CMD}" ] || _HW_FS_CMD="$("${PY_BIN}" "${CFG_LOADER}" --get telemetry.hwMetricsFsAdapter.cmd --default dfs 2>/dev/null || echo dfs)"
+  [ -n "${_HW_FS_MODE}" ] || _HW_FS_MODE="$("${PY_BIN}" "${CFG_LOADER}" --get telemetry.hwMetricsFsAdapter.mode --default dfs 2>/dev/null || echo dfs)"
+  [ -n "${_HW_FS_PREFIX}" ] || _HW_FS_PREFIX="$("${PY_BIN}" "${CFG_LOADER}" --get telemetry.hwMetricsFsAdapter.metricPrefix --default opl_dfs 2>/dev/null || echo opl_dfs)"
+fi
+_HW_FS_CMD="${_HW_FS_CMD:-dfs}"
+_HW_FS_MODE="${_HW_FS_MODE:-dfs}"
+_HW_FS_PREFIX="${_HW_FS_PREFIX:-opl_dfs}"
+export OPL_STORCLI_TARGET_OVERRIDES_JSON OPL_SMART_SKIP_DEVICES_JSON _HW_FS_CMD _HW_FS_MODE _HW_FS_PREFIX
 
 atomic_write_prom() {
   local name="$1"
@@ -734,20 +752,24 @@ PY
 
 collect_dfs() {
   local dfs_out=""
+  local fs_cmd="${_HW_FS_CMD:-dfs}"
+  local fs_pfx="${_HW_FS_PREFIX:-opl_dfs}"
   if [ -n "${OPL_HW_SAMPLE_dfs:-}" ]; then
     dfs_out="${OPL_HW_SAMPLE_dfs}"
   else
-    command -v dfs >/dev/null 2>&1 || return 0
-    dfs_out="$(timeout 10 dfs -s 2>/dev/null || true)"
+    command -v "${fs_cmd}" >/dev/null 2>&1 || return 0
+    dfs_out="$(timeout 10 "${fs_cmd}" -s 2>/dev/null || true)"
   fi
   [ -n "${dfs_out}" ] || return 0
 
   local body
-  body="$(dfs_OUT="${dfs_out}" "${PY_BIN}" - <<'PY'
+  body="$(dfs_OUT="${dfs_out}" FS_CMD="${fs_cmd}" FS_PFX="${fs_pfx}" "${PY_BIN}" - <<'PY'
 import os, re, time
 
 now = int(time.time())
 txt = os.environ.get("dfs_OUT", "")
+fs_cmd = os.environ.get("FS_CMD", "dfs")
+fs_pfx = os.environ.get("FS_PFX", "opl_dfs")
 
 health = 0
 if "HEALTH_ERR" in txt:
@@ -777,32 +799,32 @@ if m_cap:
         used_ratio = used_tb / total_tb
 
 lines = [
-    "# HELP opl_dfs_health_status dfs cluster health (0=OK, 1=WARN, 2=ERR)",
-    "# TYPE opl_dfs_health_status gauge",
-    "opl_dfs_health_status %d" % health,
-    "# HELP opl_dfs_osd_total Total configured OSD count",
-    "# TYPE opl_dfs_osd_total gauge",
-    "opl_dfs_osd_total %d" % osd_total,
-    "# HELP opl_dfs_osd_up Currently up OSD count",
-    "# TYPE opl_dfs_osd_up gauge",
-    "opl_dfs_osd_up %d" % osd_up,
-    "# HELP opl_dfs_osd_in Currently in OSD count",
-    "# TYPE opl_dfs_osd_in gauge",
-    "opl_dfs_osd_in %d" % osd_in,
-    "# HELP opl_dfs_near_full_osds Count of near-full OSDs reported by dfs",
-    "# TYPE opl_dfs_near_full_osds gauge",
-    "opl_dfs_near_full_osds %d" % near_full,
-    "# HELP opl_dfs_used_ratio dfs raw used ratio (0..1)",
-    "# TYPE opl_dfs_used_ratio gauge",
-    "opl_dfs_used_ratio %.4f" % used_ratio,
-    "# HELP opl_dfs_collector_timestamp_seconds Unix timestamp when dfs metrics were collected",
-    "# TYPE opl_dfs_collector_timestamp_seconds gauge",
-    "opl_dfs_collector_timestamp_seconds %d" % now,
+    f"# HELP {fs_pfx}_health_status {fs_cmd} cluster health (0=OK, 1=WARN, 2=ERR)",
+    f"# TYPE {fs_pfx}_health_status gauge",
+    f"{fs_pfx}_health_status %d" % health,
+    f"# HELP {fs_pfx}_osd_total Total configured OSD count",
+    f"# TYPE {fs_pfx}_osd_total gauge",
+    f"{fs_pfx}_osd_total %d" % osd_total,
+    f"# HELP {fs_pfx}_osd_up Currently up OSD count",
+    f"# TYPE {fs_pfx}_osd_up gauge",
+    f"{fs_pfx}_osd_up %d" % osd_up,
+    f"# HELP {fs_pfx}_osd_in Currently in OSD count",
+    f"# TYPE {fs_pfx}_osd_in gauge",
+    f"{fs_pfx}_osd_in %d" % osd_in,
+    f"# HELP {fs_pfx}_near_full_osds Count of near-full OSDs reported by {fs_cmd}",
+    f"# TYPE {fs_pfx}_near_full_osds gauge",
+    f"{fs_pfx}_near_full_osds %d" % near_full,
+    f"# HELP {fs_pfx}_used_ratio {fs_cmd} raw used ratio (0..1)",
+    f"# TYPE {fs_pfx}_used_ratio gauge",
+    f"{fs_pfx}_used_ratio %.4f" % used_ratio,
+    f"# HELP {fs_pfx}_collector_timestamp_seconds Unix timestamp when {fs_cmd} metrics were collected",
+    f"# TYPE {fs_pfx}_collector_timestamp_seconds gauge",
+    f"{fs_pfx}_collector_timestamp_seconds %d" % now,
 ]
 print("\n".join(lines))
 PY
 )"
-  atomic_write_prom "opl_dfs" "${body}"
+  atomic_write_prom "${fs_pfx}" "${body}"
 }
 
 collect_gpu() {
@@ -1331,7 +1353,7 @@ fi
 case "${MODE}" in
   zfs) collect_zfs ;;
   smart) collect_smart ;;
-  dfs) collect_dfs ;;
+  dfs|"${_HW_FS_MODE}") collect_dfs ;;
   gpu) collect_gpu ;;
   bond) collect_bond ;;
   pro6000) collect_pro6000 ;;

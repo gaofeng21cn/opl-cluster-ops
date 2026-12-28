@@ -27,14 +27,18 @@ CTRL_MODE="$(cfg_get controlPlane.mode keepalived_ha)"
 VIP="$(cfg_get controlPlane.vip 192.0.2.86)"
 CTRL_NIC="$(cfg_get controlPlane.nic bond0)"
 SRC="$(cfg_get controlPlane.remoteRepoDir /srv/opl-cluster)"
+STATE_PREFIX="$(cfg_get controlPlane.haSync.statePrefix "$(cfg_get clusterId opl-cluster)")"
+DATA_CATALOG_DIR="$(cfg_get controlPlane.haSync.dataCatalogDir "/srv/${STATE_PREFIX}-data-catalog")"
+MGD_PREFIX="$(cfg_get controlPlane.haSync.managedScriptPrefix "${STATE_PREFIX}")"
+ENGINE_DIR="$(cfg_get controlPlane.haSync.engineDir /srv/opl-cluster-ops)"
 HA_KEY="$(cfg_get controlPlane.haSyncKeyPath "$SRC/secrets/id_ed25519_ha_sync")"
-LOCAL_CACHE="$(cfg_get telemetry.paths.localStorageCache /var/cache/opl-cluster-local-user-storage.json)"
-METERING_DB="$(cfg_get telemetry.paths.meteringDb /var/lib/opl-cluster-metering/usage-ledger.db)"
+LOCAL_CACHE="$(cfg_get telemetry.paths.localStorageCache "/var/cache/${STATE_PREFIX}-local-user-storage.json")"
+METERING_DB="$(cfg_get telemetry.paths.meteringDb "/var/lib/${STATE_PREFIX}-metering/usage-ledger.db")"
 
 if [ "${1:-}" = "--self-test" ]; then
   bash -n "${BASH_SOURCE[0]}"
   [ -n "$SRC" ] && [ -n "$CTRL_MODE" ] || { echo "ha-sync self-test missing config fields" >&2; exit 1; }
-  echo "PASS opl-mgt-ha-sync --self-test: mode=$CTRL_MODE nic=$CTRL_NIC repo=$SRC"
+  echo "PASS opl-mgt-ha-sync --self-test: mode=$CTRL_MODE nic=$CTRL_NIC repo=$SRC state_prefix=$STATE_PREFIX"
   exit 0
 fi
 
@@ -48,7 +52,7 @@ if ! ip -4 -o addr show dev "$CTRL_NIC" | grep -qw "$VIP"; then
   exit 0
 fi
 
-exec 9>/run/opl-mgt-ha-sync.lock
+exec 9>"/run/${STATE_PREFIX}-mgt-ha-sync.lock"
 if ! flock -n 9; then
   echo "[ha-sync] lock held, skip overlapping run"
   exit 0
@@ -82,7 +86,7 @@ DEST="root@${PEER_IP}:${SRC}"
 SSH_CMD="ssh -i ${HA_KEY} -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8"
 
 ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" \
-  "mkdir -p '$SRC/logs' '$SRC/backups' /var/cache /var/lib/opl-cluster-metering /var/lib/opl-cluster-qos-boost /var/lib/opl-cluster-gpu-idle-patrol /var/lib/opl-cluster-disk-fleet /var/lib/opl-cluster-optical-fleet /data/iso-repo/autoinstall /data/iso-repo/pxe-ubuntu2404 /etc/opl-net-hub"
+  "mkdir -p '$SRC/logs' '$SRC/backups' /var/cache '/var/lib/${STATE_PREFIX}-metering' '/var/lib/${STATE_PREFIX}-qos-boost' '/var/lib/${STATE_PREFIX}-gpu-idle-patrol' '/var/lib/${STATE_PREFIX}-disk-fleet' '/var/lib/${STATE_PREFIX}-optical-fleet' /data/iso-repo/autoinstall /data/iso-repo/pxe-ubuntu2404 /etc/opl-net-hub"
 
 # Anti-rollback guard: if an operator updated the standby peer's git checkout first while VIP
 # remained on this node (Keepalived nopreempt), pull newer tracked files from peer instead of
@@ -137,27 +141,27 @@ fi
 if [ -f "$LOCAL_CACHE" ]; then
   rsync -aH --update -e "$SSH_CMD" "$LOCAL_CACHE" "root@${PEER_IP}:${LOCAL_CACHE}"
 fi
-if [ -d /srv/opl-cluster-data-catalog ]; then
-  rsync -aH --delete -e "$SSH_CMD" /srv/opl-cluster-data-catalog/ "root@${PEER_IP}:/srv/opl-cluster-data-catalog/"
+if [ -d "$DATA_CATALOG_DIR" ]; then
+  rsync -aH --delete -e "$SSH_CMD" "${DATA_CATALOG_DIR}/" "root@${PEER_IP}:${DATA_CATALOG_DIR}/"
 fi
-if [ -d /var/lib/opl-cluster-qos-boost ]; then
-  rsync -aH --delete -e "$SSH_CMD" /var/lib/opl-cluster-qos-boost/ "root@${PEER_IP}:/var/lib/opl-cluster-qos-boost/"
+if [ -d "/var/lib/${STATE_PREFIX}-qos-boost" ]; then
+  rsync -aH --delete -e "$SSH_CMD" "/var/lib/${STATE_PREFIX}-qos-boost/" "root@${PEER_IP}:/var/lib/${STATE_PREFIX}-qos-boost/"
 fi
-if [ -d /var/lib/opl-cluster-gpu-idle-patrol ]; then
-  rsync -aH --delete -e "$SSH_CMD" /var/lib/opl-cluster-gpu-idle-patrol/ "root@${PEER_IP}:/var/lib/opl-cluster-gpu-idle-patrol/"
+if [ -d "/var/lib/${STATE_PREFIX}-gpu-idle-patrol" ]; then
+  rsync -aH --delete -e "$SSH_CMD" "/var/lib/${STATE_PREFIX}-gpu-idle-patrol/" "root@${PEER_IP}:/var/lib/${STATE_PREFIX}-gpu-idle-patrol/"
 fi
-if [ -d /var/lib/opl-cluster-disk-fleet ]; then
-  rsync -aH --update -e "$SSH_CMD" /var/lib/opl-cluster-disk-fleet/ "root@${PEER_IP}:/var/lib/opl-cluster-disk-fleet/"
+if [ -d "/var/lib/${STATE_PREFIX}-disk-fleet" ]; then
+  rsync -aH --update -e "$SSH_CMD" "/var/lib/${STATE_PREFIX}-disk-fleet/" "root@${PEER_IP}:/var/lib/${STATE_PREFIX}-disk-fleet/"
 fi
-if [ -d /var/lib/opl-cluster-optical-fleet ]; then
-  rsync -aH --update -e "$SSH_CMD" /var/lib/opl-cluster-optical-fleet/ "root@${PEER_IP}:/var/lib/opl-cluster-optical-fleet/"
+if [ -d "/var/lib/${STATE_PREFIX}-optical-fleet" ]; then
+  rsync -aH --update -e "$SSH_CMD" "/var/lib/${STATE_PREFIX}-optical-fleet/" "root@${PEER_IP}:/var/lib/${STATE_PREFIX}-optical-fleet/"
 fi
-if [ -d /var/lib/opl-cluster-digest/ai-advice ]; then
+if [ -d "/var/lib/${STATE_PREFIX}-digest/ai-advice" ]; then
   ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" \
-    "mkdir -p /var/lib/opl-cluster-digest/ai-advice"
-  rsync -aH --update -e "$SSH_CMD" /var/lib/opl-cluster-digest/ai-advice/ "root@${PEER_IP}:/var/lib/opl-cluster-digest/ai-advice/"
+    "mkdir -p '/var/lib/${STATE_PREFIX}-digest/ai-advice'"
+  rsync -aH --update -e "$SSH_CMD" "/var/lib/${STATE_PREFIX}-digest/ai-advice/" "root@${PEER_IP}:/var/lib/${STATE_PREFIX}-digest/ai-advice/"
 fi
-for snap_file in /var/cache/opl-cluster-storage-facts.json /data/iso-repo/storage-facts.json /data/iso-repo/compute-status.json /data/iso-repo/cost-ledger.json /data/iso-repo/disk-fleet.json /data/iso-repo/optical-fleet.json; do
+for snap_file in "/var/cache/${STATE_PREFIX}-storage-facts.json" /data/iso-repo/storage-facts.json /data/iso-repo/compute-status.json /data/iso-repo/cost-ledger.json /data/iso-repo/disk-fleet.json /data/iso-repo/optical-fleet.json; do
   if [ -f "$snap_file" ]; then
     rsync -aH --update -e "$SSH_CMD" "$snap_file" "root@${PEER_IP}:${snap_file}"
   fi
@@ -206,13 +210,13 @@ install_atomic "$SRC/scripts/opl-slurm-metrics.py" /usr/local/sbin/opl-slurm-met
 install_atomic "$SRC/scripts/opl-weekly-digest.py" /usr/local/sbin/opl-weekly-digest.py
 install_atomic "$SRC/scripts/opl-member-evidence.py" /usr/local/sbin/opl-member-evidence.py
 install_atomic "$SRC/scripts/ha/opl-edge-watchdog.py" /usr/local/sbin/opl-edge-watchdog.py
-install_atomic "$SRC/scripts/ha/opl-cluster-slurmdbd-backup.sh" /usr/local/sbin/opl-cluster-slurmdbd-backup.sh
-install_atomic "$SRC/scripts/opl-cluster-control-backup.sh" /usr/local/sbin/opl-cluster-control-backup.sh
-install_atomic "$SRC/scripts/ha/opl-cluster-compute-collector-run.sh" /usr/local/bin/opl-cluster-compute-collector-run
-install_atomic "$SRC/scripts/ha/opl-cluster-storage-facts-run.sh" /usr/local/bin/opl-cluster-storage-facts-run
-install_atomic "$SRC/scripts/ha/opl-cluster-cost-ledger-run.sh" /usr/local/bin/opl-cluster-cost-ledger-run
-install_atomic "$SRC/scripts/ha/opl-cluster-disk-fleet-run.sh" /usr/local/bin/opl-cluster-disk-fleet-run
-install_atomic "$SRC/scripts/ha/opl-cluster-optical-fleet-run.sh" /usr/local/bin/opl-cluster-optical-fleet-run
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-slurmdbd-backup.sh" "/usr/local/sbin/${MGD_PREFIX}-slurmdbd-backup.sh"
+install_atomic "$SRC/scripts/${MGD_PREFIX}-control-backup.sh" "/usr/local/sbin/${MGD_PREFIX}-control-backup.sh"
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-compute-collector-run.sh" "/usr/local/bin/${MGD_PREFIX}-compute-collector-run"
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-storage-facts-run.sh" "/usr/local/bin/${MGD_PREFIX}-storage-facts-run"
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-cost-ledger-run.sh" "/usr/local/bin/${MGD_PREFIX}-cost-ledger-run"
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-disk-fleet-run.sh" "/usr/local/bin/${MGD_PREFIX}-disk-fleet-run"
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-optical-fleet-run.sh" "/usr/local/bin/${MGD_PREFIX}-optical-fleet-run"
 install_atomic "$SRC/scripts/ha/opl-data-catalog-sync.sh" /usr/local/sbin/opl-data-catalog-sync
 install_atomic "$SRC/scripts/opl-archive.py" /usr/local/sbin/opl-archive.py
 install_atomic "$SRC/scripts/opl-archive-ctl.py" /usr/local/sbin/opl-archive-ctl.py
@@ -223,7 +227,7 @@ install_atomic "$SRC/scripts/opl-nic-ring-tune.sh" /usr/local/sbin/opl-nic-ring-
 install_atomic "$SRC/scripts/opl-deid-cohort.py" /usr/local/sbin/opl-deid-cohort
 install_atomic "$SRC/scripts/opl-qos-boost.py" /usr/local/sbin/opl-qos-boost
 install_atomic "$SRC/scripts/opl-gpu-idle-patrol.py" /usr/local/sbin/opl-gpu-idle-patrol
-install_atomic "$SRC/scripts/ha/opl-mgt-ha-sync.sh" /usr/local/sbin/opl-mgt-ha-sync
+install_atomic "$SRC/scripts/ha/${MGD_PREFIX}-mgt-ha-sync.sh" "/usr/local/sbin/${MGD_PREFIX}-mgt-ha-sync"
 
 if [ -d /etc/slurm ]; then
   rsync -aH --exclude='slurmdbd.conf' -e "$SSH_CMD" /etc/slurm/ "root@${PEER_IP}:/etc/slurm/"
@@ -239,8 +243,8 @@ for sbin_item in \
   /usr/local/sbin/opl-weekly-digest.py \
   /usr/local/sbin/opl-member-evidence.py \
   /usr/local/sbin/opl-edge-watchdog.py \
-  /usr/local/sbin/opl-cluster-slurmdbd-backup.sh \
-  /usr/local/sbin/opl-cluster-control-backup.sh \
+  "/usr/local/sbin/${MGD_PREFIX}-slurmdbd-backup.sh" \
+  "/usr/local/sbin/${MGD_PREFIX}-control-backup.sh" \
   /usr/local/sbin/opl-data-catalog-sync \
   /usr/local/sbin/opl-archive.py \
   /usr/local/sbin/opl-archive-ctl.py \
@@ -250,10 +254,10 @@ for sbin_item in \
   /usr/local/sbin/opl-deid-cohort \
   /usr/local/sbin/opl-qos-boost \
   /usr/local/sbin/opl-gpu-idle-patrol \
-  /usr/local/sbin/opl-mgt-ha-sync; do
+  "/usr/local/sbin/${MGD_PREFIX}-mgt-ha-sync"; do
   [ -f "$sbin_item" ] && rsync -aH -e "$SSH_CMD" "$sbin_item" "root@${PEER_IP}:${sbin_item}"
 done
-for bin_item in /usr/local/bin/opl-cluster-compute-collector-run /usr/local/bin/opl-cluster-storage-facts-run /usr/local/bin/opl-cluster-cost-ledger-run /usr/local/bin/opl-cluster-disk-fleet-run /usr/local/bin/opl-cluster-optical-fleet-run; do
+for bin_item in "/usr/local/bin/${MGD_PREFIX}-compute-collector-run" "/usr/local/bin/${MGD_PREFIX}-storage-facts-run" "/usr/local/bin/${MGD_PREFIX}-cost-ledger-run" "/usr/local/bin/${MGD_PREFIX}-disk-fleet-run" "/usr/local/bin/${MGD_PREFIX}-optical-fleet-run"; do
   [ -f "$bin_item" ] && rsync -aH -e "$SSH_CMD" "$bin_item" "root@${PEER_IP}:${bin_item}"
 done
 [ -f /etc/profile.d/opl-cluster-net.sh ] && rsync -aH -e "$SSH_CMD" /etc/profile.d/opl-cluster-net.sh "root@${PEER_IP}:/etc/profile.d/opl-cluster-net.sh"
@@ -321,7 +325,7 @@ fi
 # Atomically converge control-plane systemd units & timers on both HA hosts
 BOOST_RELOAD_LOCAL=0
 BOOST_RELOAD_PEER=0
-for unit_name in opl-qos-boost-reconcile.service opl-qos-boost-reconcile.timer opl-gpu-idle-patrol.service opl-gpu-idle-patrol.timer opl-slurm-metrics.service opl-slurm-metrics.timer opl-weekly-personal.service opl-weekly-personal.timer opl-cluster-compute-collector.service opl-cluster-compute-collector.timer opl-cluster-storage-facts.service opl-cluster-storage-facts.timer opl-cluster-cost-ledger.service opl-cluster-cost-ledger.timer opl-cluster-disk-fleet.service opl-cluster-disk-fleet.timer opl-cluster-optical-fleet.service opl-cluster-optical-fleet.timer; do
+for unit_name in opl-qos-boost-reconcile.service opl-qos-boost-reconcile.timer opl-gpu-idle-patrol.service opl-gpu-idle-patrol.timer opl-slurm-metrics.service opl-slurm-metrics.timer opl-weekly-personal.service opl-weekly-personal.timer "${MGD_PREFIX}-compute-collector.service" "${MGD_PREFIX}-compute-collector.timer" "${MGD_PREFIX}-storage-facts.service" "${MGD_PREFIX}-storage-facts.timer" "${MGD_PREFIX}-cost-ledger.service" "${MGD_PREFIX}-cost-ledger.timer" "${MGD_PREFIX}-disk-fleet.service" "${MGD_PREFIX}-disk-fleet.timer" "${MGD_PREFIX}-optical-fleet.service" "${MGD_PREFIX}-optical-fleet.timer"; do
   UNIT_SRC="$SRC/configs/systemd/$unit_name"
   UNIT_DST="/etc/systemd/system/$unit_name"
   if [ -f "$UNIT_SRC" ]; then
@@ -351,14 +355,46 @@ done
 if [ "$BOOST_RELOAD_LOCAL" -eq 1 ]; then
   systemctl daemon-reload
 fi
-for timer_name in opl-qos-boost-reconcile.timer opl-gpu-idle-patrol.timer opl-slurm-metrics.timer opl-weekly-personal.timer opl-cluster-compute-collector.timer opl-cluster-storage-facts.timer opl-cluster-cost-ledger.timer opl-cluster-disk-fleet.timer opl-cluster-optical-fleet.timer; do
+for timer_name in opl-qos-boost-reconcile.timer opl-gpu-idle-patrol.timer opl-slurm-metrics.timer opl-weekly-personal.timer "${MGD_PREFIX}-compute-collector.timer" "${MGD_PREFIX}-storage-facts.timer" "${MGD_PREFIX}-cost-ledger.timer" "${MGD_PREFIX}-disk-fleet.timer" "${MGD_PREFIX}-optical-fleet.timer"; do
   if [ -f "/etc/systemd/system/$timer_name" ]; then
     systemctl enable --now "$timer_name" >/dev/null 2>&1 || true
   fi
 done
 if [ "$BOOST_RELOAD_PEER" -eq 1 ]; then
   ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" \
-    "systemctl daemon-reload && for t in opl-qos-boost-reconcile.timer opl-gpu-idle-patrol.timer opl-slurm-metrics.timer opl-weekly-personal.timer opl-cluster-compute-collector.timer opl-cluster-storage-facts.timer opl-cluster-cost-ledger.timer opl-cluster-disk-fleet.timer opl-cluster-optical-fleet.timer; do [ -f /etc/systemd/system/\$t ] && systemctl enable --now \$t >/dev/null 2>&1 || true; done"
+    "systemctl daemon-reload && for t in opl-qos-boost-reconcile.timer opl-gpu-idle-patrol.timer opl-slurm-metrics.timer opl-weekly-personal.timer ${MGD_PREFIX}-compute-collector.timer ${MGD_PREFIX}-storage-facts.timer ${MGD_PREFIX}-cost-ledger.timer ${MGD_PREFIX}-disk-fleet.timer ${MGD_PREFIX}-optical-fleet.timer; do [ -f /etc/systemd/system/\$t ] && systemctl enable --now \$t >/dev/null 2>&1 || true; done"
+fi
+
+# Optionally converge read-only opl-cluster-ops engine checkout & per-unit engine drop-ins (zero global --delete on systemd)
+if [ -n "$ENGINE_DIR" ] && [ -d "$ENGINE_DIR/opl_cluster_ops" ]; then
+  ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" "mkdir -p '$ENGINE_DIR'"
+  rsync -aH --delete -e "$SSH_CMD" "${ENGINE_DIR}/" "root@${PEER_IP}:${ENGINE_DIR}/"
+fi
+ENGINE_DROPIN_RELOAD_PEER=0
+for eng_unit in \
+  opl-weekly-digest.service opl-weekly-personal.service opl-drift-check.service \
+  "${MGD_PREFIX}-compute-collector.service" "${MGD_PREFIX}-storage-facts.service" \
+  "${MGD_PREFIX}-cost-ledger.service" "${MGD_PREFIX}-disk-fleet.service" \
+  "${MGD_PREFIX}-optical-fleet.service" opl-slurm-metrics.service \
+  opl-bmc-redfish-metrics.service opl-hw-metrics@.service \
+  opl-gpu-idle-patrol.service opl-qos-boost-reconcile.service \
+  "${MGD_PREFIX}-mgt-ha-sync.service"; do
+  eng_drop="/etc/systemd/system/${eng_unit}.d/30-opl-cluster-ops-engine.conf"
+  if [ -f "$eng_drop" ]; then
+    local_dsha="$(sha256sum "$eng_drop" | awk '{print $1}')"
+    peer_dsha="$(ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" \
+      "if [ -f '$eng_drop' ]; then sha256sum '$eng_drop' | awk '{print \$1}'; else echo MISSING; fi")"
+    if [ "$peer_dsha" != "$local_dsha" ]; then
+      ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" "mkdir -p '/etc/systemd/system/${eng_unit}.d'"
+      rsync -aH -e "$SSH_CMD" "$eng_drop" "root@${PEER_IP}:${eng_drop}"
+      ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" "chown root:root '$eng_drop' && chmod 0644 '$eng_drop'"
+      ENGINE_DROPIN_RELOAD_PEER=1
+      echo "[ha-sync] converged peer ($PEER_IP) $eng_drop"
+    fi
+  fi
+done
+if [ "$ENGINE_DROPIN_RELOAD_PEER" -eq 1 ]; then
+  ssh -i "$HA_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "root@${PEER_IP}" "systemctl daemon-reload"
 fi
 
 mkdir -p "$SRC/logs"

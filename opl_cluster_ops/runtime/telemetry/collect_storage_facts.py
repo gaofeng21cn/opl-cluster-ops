@@ -266,7 +266,10 @@ def collect_storage_facts(cfg: Dict[str, Any], cleaner: Any, args: Any, cmod: An
     for pk, _ in warm_pool_specs:
         out_facts[f"{pk}UserQuotas"] = warm_user_quotas_by_pool.get(pk, {})
     out_facts["extraUserStorage"] = extra_user_storage
-    out_facts["publicIcfsItems"] = public_dfs_items
+    _pub_key = str(getattr(cmod, "_SP_PUBLIC_ITEMS_KEY", "publicIcfsItems") or "publicIcfsItems")
+    out_facts[_pub_key] = public_dfs_items
+    if _pub_key != "publicIcfsItems":
+        out_facts["publicIcfsItems"] = public_dfs_items
     return out_facts
 
 

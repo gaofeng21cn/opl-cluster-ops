@@ -1733,13 +1733,16 @@ DOCS_JS_BODY = r"""/* Self-contained Progressive Enhancement: Switcher, opl-them
     return String(raw || "").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
   }
 
+  var _WARM_POOLS = (typeof POOL_ORDER !== "undefined" && POOL_ORDER.length) ? POOL_ORDER : ["pool1p", "pool2p"];
+  var _DEFAULT_POOL = _WARM_POOLS[0] || "pool1p";
+
   function substituteText(orig, user, pool) {
     if (!user) return orig;
     var out = orig
       .replace(/<你的用户名>|<你的账号>|<用户名>|<账号>/g, user)
       .replace(/(用户名:\s*)<xxx>/g, "$1" + user)
       .replace(/(User\s+)<xxx>/g, "$1" + user);
-    if (pool === "pool1p" || pool === "pool2p") {
+    if (_WARM_POOLS.indexOf(pool) >= 0) {
       out = out.replace(/<主池>|<你的主存储池>/g, pool);
     }
     return out;
@@ -1757,7 +1760,7 @@ DOCS_JS_BODY = r"""/* Self-contained Progressive Enhancement: Switcher, opl-them
 
     function applySubstitution(user, pool) {
       var cleanUser = sanitizeUsername(user);
-      var cleanPool = (pool === "pool2p") ? "pool2p" : "pool1p";
+      var cleanPool = (_WARM_POOLS.indexOf(pool) >= 0) ? pool : _DEFAULT_POOL;
       if (cleanUser && POOL_MAP[cleanUser]) {
         cleanPool = POOL_MAP[cleanUser];
         if (poolSelect) poolSelect.value = cleanPool;
@@ -1780,15 +1783,15 @@ DOCS_JS_BODY = r"""/* Self-contained Progressive Enhancement: Switcher, opl-them
     }
 
     var savedUser = "";
-    var savedPool = "pool1p";
+    var savedPool = _DEFAULT_POOL;
     try {
       var qUser = sanitizeUsername(new URLSearchParams(window.location.search).get("user") || "");
       savedUser = qUser || sanitizeUsername(localStorage.getItem(USER_KEY) || "");
-      savedPool = localStorage.getItem(POOL_KEY) || (savedUser && POOL_MAP[savedUser]) || "pool1p";
+      savedPool = localStorage.getItem(POOL_KEY) || (savedUser && POOL_MAP[savedUser]) || _DEFAULT_POOL;
     } catch (_e) {}
 
     if (userInput && savedUser) userInput.value = savedUser;
-    if (poolSelect && (savedPool === "pool1p" || savedPool === "pool2p")) poolSelect.value = savedPool;
+    if (poolSelect && _WARM_POOLS.indexOf(savedPool) >= 0) poolSelect.value = savedPool;
     if (savedUser || bar) {
       applySubstitution(savedUser, savedPool);
     }
@@ -1796,7 +1799,7 @@ DOCS_JS_BODY = r"""/* Self-contained Progressive Enhancement: Switcher, opl-them
     if (userInput) {
       userInput.addEventListener("input", function () {
         var u = sanitizeUsername(userInput.value);
-        var p = (u && POOL_MAP[u]) ? POOL_MAP[u] : (poolSelect ? poolSelect.value : "pool1p");
+        var p = (u && POOL_MAP[u]) ? POOL_MAP[u] : (poolSelect ? poolSelect.value : _DEFAULT_POOL);
         if (poolSelect && p) poolSelect.value = p;
         try {
           if (u) {
@@ -1812,7 +1815,7 @@ DOCS_JS_BODY = r"""/* Self-contained Progressive Enhancement: Switcher, opl-them
     if (poolSelect) {
       poolSelect.addEventListener("change", function () {
         var u = userInput ? sanitizeUsername(userInput.value) : savedUser;
-        var p = poolSelect.value === "pool2p" ? "pool2p" : "pool1p";
+        var p = (_WARM_POOLS.indexOf(poolSelect.value) >= 0) ? poolSelect.value : _DEFAULT_POOL;
         try {
           localStorage.setItem(POOL_KEY, p);
         } catch (_e) {}
@@ -1825,7 +1828,7 @@ DOCS_JS_BODY = r"""/* Self-contained Progressive Enhancement: Switcher, opl-them
         try {
           localStorage.removeItem(USER_KEY);
         } catch (_e) {}
-        applySubstitution("", poolSelect ? poolSelect.value : "pool1p");
+        applySubstitution("", poolSelect ? poolSelect.value : _DEFAULT_POOL);
       });
     }
   }
@@ -2462,9 +2465,11 @@ def _wrap_page(
             '<div class="opl-personalize-bar__controls">'
             '<input id="opl-doc-user-input" class="opl-personalize-input" type="text" autocomplete="username" spellcheck="false" placeholder="输入集群短账号…" aria-label="你的集群短账号">'
             '<select id="opl-doc-pool-select" class="opl-personalize-select" aria-label="主工作区存储池">'
-            '<option value="pool1p">Pool #1 AI区 (/pool/pool1p)</option>'
-            '<option value="pool2p">Pool #2 基因区 (/pool/pool2p)</option>'
-            "</select>"
+            + "".join(
+                f'<option value="{html.escape(pid, quote=True)}">{html.escape(str(((_CLUSTER_CFG.get("storagePools") or {}).get(pid) or {}).get("shortTitle") or pid))} ({html.escape(str(((_CLUSTER_CFG.get("storagePools") or {}).get(pid) or {}).get("mount") or f"/pool/{pid}"))})</option>'
+                for pid in WARM_POOL_IDS
+            )
+            + "</select>"
             '<button type="button" id="opl-doc-user-reset" class="opl-personalize-reset">恢复占位符</button>'
             "</div>"
             "</div>"
@@ -2713,7 +2718,7 @@ def _build_index_markdown() -> str:
         "- `gpu-ppu`: 16 x PPU-ZW810E 96 GB HBM / 2 TB RAM (`grp-gpu-ppu`; bind local `/scratch` for `rtccache`)",
         "- `~/work` (RStudio `/data`): permanent shared project workspace (forbid `>100k` tiny files; divert caches off `~`)",
         "- `/scratch` & `$TMPDIR`: node-local NVMe/SSD scratch (auto-purged after 7 days)",
-        "- `/pool/pool1p/rawdata/` & `/pool/pool2p/rawdata/`: read-only shared hot cohorts",
+        "- " + " & ".join(f"`/pool/{pid}/rawdata/`" for pid in WARM_POOL_IDS) + ": read-only shared hot cohorts",
         "- `/pool/archive`: 2.7 PB read-only cold archive (`/archive-search/` + Apptainer `--overlay`)",
         "",
         "## 10 Scenario Tutorials (Raw Markdown)",
@@ -2747,7 +2752,7 @@ def _build_index_body() -> str:
     return f"""
 <section class="docs-hero">
   <h1>科研计算教程与速查手册中心</h1>
-  <p>首屏 10 秒查清<strong>算力分区与存储目录规则</strong>，全站日常操作提炼为 <strong>10 篇文件名一看就懂的实战教程</strong>（全部支持<strong>输入短账号自动代入命令</strong>与下载原名 <code>.md</code>，按 <kbd>⌘K</kbd> 跨全站搜报错或命令）。唯一入口：<strong><code>https://hpc.example.test</code></strong>。</p>
+  <p>首屏 10 秒查清<strong>算力分区与存储目录规则</strong>，全站日常操作提炼为 <strong>10 篇文件名一看就懂的实战教程</strong>（全部支持<strong>输入短账号自动代入命令</strong>与下载原名 <code>.md</code>，按 <kbd>⌘K</kbd> 跨全站搜报错或命令）。唯一入口：<strong><code>{html.escape(PORTAL_BASE_URL)}</code></strong>。</p>
   <a class="docs-release-bar" href="updates.html">
     <span class="docs-release-bar__lead">
       <span class="docs-release-bar__tag">2026-12-23 更新日志</span>
@@ -2780,13 +2785,13 @@ def _build_index_body() -> str:
   <div class="docs-agent-box__grid">
     <div class="docs-agent-box__pane">
       <span class="docs-agent-box__label">1. 复制这段引导词直接发给你的 Agent</span>
-      <pre><code>请帮我连接并使用科研计算集群共享 HPC 集群（https://hpc.example.test），我的集群短账号是 &lt;你的用户名&gt;。
+      <pre><code>请帮我连接并使用{html.escape(BRAND_ORG_NAME)}共享 HPC 集群（{html.escape(PORTAL_BASE_URL)}），我的集群短账号是 &lt;你的用户名&gt;。
 操作前请先从门户根域名读取 /skill.md（连接、集约用卡与存储红线）和 /agent/status.json（实时空闲卡位与推荐分区）。
-严格遵守：① 所有 ssh/scp/rsync 必带 -o BatchMode=yes -o PasswordAuthentication=no 防锁号（未免密请打印公钥让我贴到 https://hpc.example.test/ipa/ui/）；② 珍惜公共算力：勿见有空闲卡就多占卡，预处理走 cpu，GPU 先单卡跑通并压满效率，禁止空挂 opl-dev 等回复，测完立刻 opl-dev down，长任务投紧凑 --time 的 sbatch 自动释放。</code></pre>
+严格遵守：① 所有 ssh/scp/rsync 必带 -o BatchMode=yes -o PasswordAuthentication=no 防锁号（未免密请打印公钥让我贴到 {html.escape(PORTAL_BASE_URL)}/ipa/ui/）；② 珍惜公共算力：勿见有空闲卡就多占卡，预处理走 cpu，GPU 先单卡跑通并压满效率，禁止空挂 opl-dev 等回复，测完立刻 opl-dev down，长任务投紧凑 --time 的 sbatch 自动释放。</code></pre>
     </div>
     <div class="docs-agent-box__pane">
       <span class="docs-agent-box__label">2. 或一行命令永久安装集群 Skill（RFC v0.2.0）</span>
-      <pre><code>npx skills add https://hpc.example.test</code></pre>
+      <pre><code>npx skills add {html.escape(PORTAL_BASE_URL)}</code></pre>
       <div class="docs-agent-box__endpoints">
         <span>机器入口：</span>
         <a href="/skill.md">/skill.md</a>

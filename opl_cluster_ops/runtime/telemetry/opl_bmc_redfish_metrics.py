@@ -124,7 +124,8 @@ def build_credential_candidates(
     if u_user and u_pass:
         cands.append((u_user, u_pass))
     if u_pass:
-        for alt_user in ("root", "ADMIN", "admin"):
+        _bmc_extra = tuple(str(x).strip() for x in ((_CLUSTER_CFG.get("telemetry") or {}).get("bmcFallbackUsers") or ()) if str(x).strip())
+        for alt_user in ("root", "ADMIN", "admin", *_bmc_extra):
             if alt_user != u_user:
                 cands.append((alt_user, u_pass))
     return cands
@@ -141,7 +142,8 @@ def parse_bmc_targets(
             uname = (row.get("UnifiedName") or "").strip()
             cat = (row.get("Category") or "").strip()
             oob_field = (row.get("OOB_208_IP") or "").strip()
-            if not uname or "交换机" in cat or "Switch" in cat or uname.startswith(("sw-", "retired-", "ops-dfs_appliance")):
+            _bmc_ignore_pfx = tuple(str(x).strip() for x in ((_CLUSTER_CFG.get("telemetry") or {}).get("bmcIgnoredHostPrefixes") or ("sw-", "retired-", "ops-dfs_appliance")) if str(x).strip())
+            if not uname or "交换机" in cat or "Switch" in cat or uname.startswith(_bmc_ignore_pfx):
                 continue
             if not oob_field:
                 continue

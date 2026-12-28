@@ -915,17 +915,37 @@ def assemble_optical_snapshot(
     comware_direct = bool(comware_probe.get("directActive", False))
     comware_dom: Dict[str, Dict[str, Any]] = comware_probe.get("dom") or {}
 
-    core_sw_ids = {
-        str(s.get("id"))
-        for s in switches_cfg
-        if s.get("driver") == "inop" or s.get("role") == "core" or s.get("tier") == "core"
-    } or {"sw-core-01"}
-    access_sw_ids = {
-        str(s.get("id"))
-        for s in switches_cfg
-        if str(s.get("id")) not in core_sw_ids and s.get("plane") != "oob208"
-    }
-    primary_core_sw_id = next((str(s.get("id")) for s in switches_cfg if str(s.get("id")) in core_sw_ids), "sw-core-01")
+    _opt_cfg = (_CLUSTER_CFG.get("telemetry") or {}).get("opticalFleet") or {}
+    _cfg_core_ids = {str(x).strip() for x in (_opt_cfg.get("coreSwitchIds") or ()) if str(x).strip()}
+    _cfg_access_ids = {str(x).strip() for x in (_opt_cfg.get("accessSwitchIds") or ()) if str(x).strip()}
+    _core_ip = str((_CLUSTER_CFG.get("telemetry") or {}).get("coreSwitch25gIp") or "").strip()
+    _biz_ip = str((_CLUSTER_CFG.get("telemetry") or {}).get("bizSwitch10gIp") or "").strip()
+
+    core_sw_ids = (
+        _cfg_core_ids
+        or {
+            str(s.get("id"))
+            for s in switches_cfg
+            if s.get("driver") == "inop"
+            or s.get("role") == "core"
+            or s.get("tier") == "core"
+            or (_core_ip and str(s.get("ip") or "").strip() == _core_ip)
+        }
+        or {"sw-core-01"}
+    )
+    access_sw_ids = (
+        _cfg_access_ids
+        or {
+            str(s.get("id"))
+            for s in switches_cfg
+            if str(s.get("id")) not in core_sw_ids
+            and (
+                s.get("plane") != "oob208"
+                or (_biz_ip and str(s.get("ip") or "").strip() == _biz_ip)
+            )
+        }
+    )
+    primary_core_sw_id = next((str(s.get("id")) for s in switches_cfg if str(s.get("id")) in core_sw_ids), next(iter(sorted(core_sw_ids)), "sw-core-01"))
 
     def lookup_switch_dom(sw_id: str, sw_port: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
         c_port = canonicalize_switch_port(sw_port)

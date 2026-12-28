@@ -52,8 +52,136 @@ _POOL_SEARCH_ALIASES = dict(_DEFAULT_POOL_SEARCH_ALIASES)
 _COLD_QUERY_ALIASES = dict(_DEFAULT_COLD_QUERY_ALIASES)
 _WARM_ACTIVE_MEMBER_POOLS = ("pool1p", "pool2p")
 _COLD_ARCHIVE_MEMBER_POOLS = ("archive-z02", "archive-only")
+_LEGACY_EXCLUDED_STATUSES = ("active-reclaimed", "retired-admin", "legacy-host", "legacy-dfs")
 _RAW_INDEX_HTML_TEMPLATE = ""
 INDEX_HTML_TEMPLATE = ""
+
+
+def _render_index_html(cluster_cfg, arch_pol):
+    if not _RAW_INDEX_HTML_TEMPLATE:
+        return ""
+    brand_cfg = cluster_cfg.get("brand") or {}
+    domain_cfg = cluster_cfg.get("domain") or {}
+    paths_cfg = cluster_cfg.get("paths") or {}
+    storage_pools = cluster_cfg.get("storagePools") or {}
+    portal_pol = arch_pol.get("portal") or {}
+    vpools = portal_pol.get("virtualPools") or {}
+
+    brand_parent = str(brand_cfg.get("parentName") or brand_cfg.get("shortName") or brand_cfg.get("orgName") or "OPL Cluster").strip()
+    public_host = str(domain_cfg.get("publicHostname") or "hpc.example.test").strip()
+    logo_url = str(brand_cfg.get("logoUrl") or "/public/opl-cluster-logo.svg").strip()
+    catalog_dir = str(paths_cfg.get("catalogDir") or "/pool/pool1p/shared/CATALOG/").strip()
+
+    warm_keys = list(_WARM_ACTIVE_MEMBER_POOLS)
+    def _pool_meta(pid, fallback_title, fallback_mount):
+        spec = storage_pools.get(pid) if isinstance(storage_pools.get(pid), dict) else {}
+        return (
+            str(spec.get("shortTitle") or fallback_title),
+            str(spec.get("mount") or fallback_mount),
+            str(spec.get("targetHost") or ""),
+        )
+
+    p1_id = warm_keys[0] if len(warm_keys) > 0 else "pool1p"
+    p2_id = warm_keys[1] if len(warm_keys) > 1 else "pool2p"
+    p1_title, p1_mount, p1_host = _pool_meta(p1_id, "Pool #1 AI区", f"/pool/{p1_id}")
+    p2_title, p2_mount, p2_host = _pool_meta(p2_id, "Pool #2 基因区", f"/pool/{p2_id}")
+
+    pool_options = ['      <option value="">全部存储分区</option>']
+    for pid, spec in storage_pools.items():
+        if not isinstance(spec, dict) or spec.get("role") == "cold_archive_legacy":
+            continue
+        if pid in warm_keys or pid == "archive-z02":
+            st = str(spec.get("shortTitle") or pid)
+            mnt = str(spec.get("mount") or f"/pool/{pid}")
+            pool_options.append(f'      <option value="{html.escape(str(pid), quote=True)}">{html.escape(st)} ({html.escape(mnt)})</option>')
+    if "multi-pool" in vpools or not pool_options[1:]:
+        mp_title = str((vpools.get("multi-pool") or {}).get("shortTitle") or "跨池多副本")
+        pool_options.append(f'      <option value="multi-pool">{html.escape(mp_title)}资产</option>')
+
+    pool_labels_js = {}
+    for pid, spec in storage_pools.items():
+        if isinstance(spec, dict) and spec.get("shortTitle"):
+            pool_labels_js[str(pid)] = str(spec["shortTitle"])
+    for vpid, vspec in vpools.items():
+        if isinstance(vspec, dict) and vspec.get("shortTitle"):
+            pool_labels_js[str(vpid)] = str(vspec["shortTitle"])
+    pool_labels_js.setdefault("unassigned", "未分配主池")
+    host_repls = []
+    for pid, spec in storage_pools.items():
+        if not isinstance(spec, dict):
+            continue
+        st = str(spec.get("shortTitle") or "").strip()
+        th = str(spec.get("targetHost") or "").strip()
+        if th and st:
+            host_repls.append([th, st])
+        if pid and st:
+            host_repls.append([str(pid), st])
+    p1_short_badge = p1_title.split()[0] if " " in p1_title else p1_title
+    p2_short_badge = p2_title.split()[0] if " " in p2_title else p2_title
+    if " #" in p1_title:
+        p1_short_badge = p1_title.split(" ", 2)[0] + " " + p1_title.split(" ", 2)[1]
+    if " #" in p2_title:
+        p2_short_badge = p2_title.split(" ", 2)[0] + " " + p2_title.split(" ", 2)[1]
+
+    out = _RAW_INDEX_HTML_TEMPLATE
+    out = out.replace("__BROWSER_URL__", html.escape(BROWSER_URL, quote=True))
+    out = out.replace("OPL Cluster", html.escape(brand_parent))
+    out = out.replace("hpc.example.test", html.escape(public_host))
+    out = out.replace("/public/opl-cluster-logo.svg", html.escape(logo_url, quote=True))
+
+    # Replace pool filter options block cleanly
+    out = re.sub(
+        r'(<select id="poolFilter"[^>]*>\n)(.*?)(\n    </select>)',
+        lambda m: m.group(1) + "\n".join(pool_options) + m.group(3),
+        out,
+        count=1,
+        flags=re.S,
+    )
+    out = out.replace("Pool #1 AI区 (/pool/pool1p)", f"{html.escape(p1_title)} ({html.escape(p1_mount)})")
+    out = out.replace("Pool #2 基因区 (/pool/pool2p)", f"{html.escape(p2_title)} ({html.escape(p2_mount)})")
+    out = out.replace("Pool #1 AI区", html.escape(p1_title))
+    out = out.replace("Pool #2 基因区", html.escape(p2_title))
+    out = out.replace("Pool #1/#2", html.escape(f"{p1_short_badge} / {p2_short_badge}"))
+    out = out.replace("Pool #1 · Pool #2", html.escape(f"{p1_short_badge} · {p2_short_badge}"))
+    out = out.replace("Pool #1 精选", html.escape(f"{p1_short_badge} 精选"))
+    out = out.replace("/pool/pool1p/shared/CATALOG/", html.escape(catalog_dir))
+    out = out.replace(
+        "/pool/pool1p/shared/CATALOG/inventory/mpi-argo-index.csv",
+        html.escape(catalog_dir.rstrip("/") + "/inventory/mpi-argo-index.csv"),
+    )
+    out = out.replace(
+        "/pool/pool1p/shared/CATALOG/inventory/data-integrity-and-gaps.csv",
+        html.escape(catalog_dir.rstrip("/") + "/inventory/data-integrity-and-gaps.csv"),
+    )
+    out = out.replace("/pool/pool1p/", html.escape(p1_mount.rstrip("/") + "/"))
+    out = out.replace("/pool/pool2p/", html.escape(p2_mount.rstrip("/") + "/"))
+    out = out.replace("m.pool1p_active_gib", f"(m[{json.dumps(p1_id + '_active_gib')}] ?? m.pool1p_active_gib ?? '0')")
+    out = out.replace("m.pool2p_active_gib", f"(m[{json.dumps(p2_id + '_active_gib')}] ?? m.pool2p_active_gib ?? '0')")
+    out = out.replace("m.pool2p_ext_gib", f"(m[{json.dumps(p2_id + '_ext_gib')}] ?? m.pool2p_ext_gib ?? '0')")
+
+    if pool_labels_js:
+        out = re.sub(
+            r"const POOL_LABELS = \{.*?\};",
+            "const POOL_LABELS = " + json.dumps(pool_labels_js, ensure_ascii=False, indent=2) + ";",
+            out,
+            count=1,
+            flags=re.S,
+        )
+    if host_repls:
+        inject_js = (
+            "  var _oplHostMap = " + json.dumps(host_repls, ensure_ascii=False) + ";\n"
+            "  for (var _hi = 0; _hi < _oplHostMap.length; _hi++) {\n"
+            "    var _k = _oplHostMap[_hi][0], _v = _oplHostMap[_hi][1];\n"
+            "    if (_k) s = s.replace(new RegExp('\\\\b' + _k.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '(?:-0[1-3])?\\\\b', 'gi'), _v);\n"
+            "  }\n"
+        )
+        out = out.replace("  if (!s) return '';\n", "  if (!s) return '';\n" + inject_js, 1)
+    # Localize legacy status key label if overridden
+    if _LEGACY_EXCLUDED_STATUSES:
+        last_st = _LEGACY_EXCLUDED_STATUSES[-1]
+        if last_st != "legacy-dfs":
+            out = out.replace("'legacy-dfs': '旧存储遗留'", f"{json.dumps(last_st)}: '旧存储遗留'")
+    return out
 
 
 def _atomic_write_json(path, payload):
@@ -88,7 +216,7 @@ def reload_runtime_config(config_path=None, policy_path=None):
     """从 cluster.json + archive-policy.json 动态构建存储池检索别名与运行时默认路径。"""
     global DB_PATH, CATALOG_JSON_PATH, PORT, BROWSER_URL, DEFAULT_SIF
     global _BUNDLE_CACHE_MAX, _POOL_SEARCH_ALIASES, _COLD_QUERY_ALIASES
-    global _WARM_ACTIVE_MEMBER_POOLS, _COLD_ARCHIVE_MEMBER_POOLS, INDEX_HTML_TEMPLATE
+    global _WARM_ACTIVE_MEMBER_POOLS, _COLD_ARCHIVE_MEMBER_POOLS, _LEGACY_EXCLUDED_STATUSES, INDEX_HTML_TEMPLATE
 
     if _opl_cfg is not None:
         cluster_cfg = _opl_cfg.load_cluster_config(config_path)
@@ -153,10 +281,14 @@ def reload_runtime_config(config_path=None, policy_path=None):
     else:
         _COLD_ARCHIVE_MEMBER_POOLS = ("archive-z02", "archive-only")
 
+    raw_leg = portal_pol.get("legacyExcludedStatuses")
+    if isinstance(raw_leg, list) and raw_leg:
+        _LEGACY_EXCLUDED_STATUSES = tuple(str(s).strip() for s in raw_leg if str(s).strip())
+    else:
+        _LEGACY_EXCLUDED_STATUSES = ("active-reclaimed", "retired-admin", "legacy-host", "legacy-dfs")
+
     if _RAW_INDEX_HTML_TEMPLATE:
-        INDEX_HTML_TEMPLATE = _RAW_INDEX_HTML_TEMPLATE.replace(
-            "__BROWSER_URL__", html.escape(BROWSER_URL, quote=True)
-        )
+        INDEX_HTML_TEMPLATE = _render_index_html(cluster_cfg, arch_pol)
     with _BUNDLE_LOCK:
         _BUNDLE_CACHE.clear()
 
@@ -330,12 +462,10 @@ def _query_dossier_rows(conn, q="", argo="", cat="", aclass="", limit=150):
         sql += "AND archive_class = ? "
         params.append(aclass.strip())
     if cat == "former-users":
-        sql += (
-            "AND account_state IN ("
-            "'dormant','former','former-typo','former-ext',"
-            "'active-reclaimed','retired-admin','legacy-host','legacy-dfs'"
-            ") "
-        )
+        _fu_states = ("dormant", "former", "former-typo", "former-ext") + tuple(_LEGACY_EXCLUDED_STATUSES)
+        _placeholders = ",".join("?" for _ in _fu_states)
+        sql += f"AND account_state IN ({_placeholders}) "
+        params.extend(_fu_states)
     elif cat == "abuse-reclaimed":
         sql += "AND archive_class = 'B-ABUSE' "
     elif cat == "pre-reinstall":

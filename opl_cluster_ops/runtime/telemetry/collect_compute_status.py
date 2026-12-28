@@ -93,6 +93,53 @@ DEFAULT_LOCAL_STORAGE_CACHE = str(
 DEFAULT_STORAGE_FACTS_PATH = str(
     _TELEM_PATHS.get("storageFacts") or ("/var/cache/%s-storage-facts.json" % _CLUSTER_ID)
 )
+
+_STORAGE_PROBE_CFG = _TELEM_CFG.get("storageProbe") if isinstance(_TELEM_CFG.get("storageProbe"), dict) else {}
+_SP_XATTR_PREFIXES = tuple(
+    str(x).strip()
+    for x in (_STORAGE_PROBE_CFG.get("xattrPrefixes") or ("dfs", "ceph"))
+    if str(x).strip()
+) or ("dfs", "ceph")
+_SP_EXTRA_DF_EXCLUDE = tuple(
+    str(x).strip()
+    for x in (_STORAGE_PROBE_CFG.get("extraDfExcludeFsTypes") or ())
+    if str(x).strip()
+)
+_SP_EXTRA_SKIP_DIRS = tuple(
+    str(x).strip()
+    for x in (_STORAGE_PROBE_CFG.get("extraSkipDirs") or ())
+    if str(x).strip()
+)
+_SP_EXTRA_MOUNT_REGEXES = tuple(
+    str(x).strip()
+    for x in (_STORAGE_PROBE_CFG.get("extraMountRegexes") or ())
+    if str(x).strip()
+)
+_SP_EXTRA_PROCESS_NAMES = tuple(
+    str(x).strip()
+    for x in (_STORAGE_PROBE_CFG.get("extraProcessNames") or ())
+    if str(x).strip()
+)
+_SP_PUBLIC_ITEMS_KEY = str(_STORAGE_PROBE_CFG.get("publicItemsKey") or "publicIcfsItems").strip() or "publicIcfsItems"
+
+def _build_local_df_exclude_clause():
+    base_x = ["nfs", "nfs4", "cifs", "smb3", "ceph", "dfs", "fuse", "fuse.dfs", "fuse.sshfs", "autofs"]
+    base_re = ["nfs", "nfs4", "cifs", "smb", "smb3", "ceph", "dfs", "fuse", "tmpfs", "devtmpfs", "overlay", "squashfs", "iso9660", "autofs"]
+    for tok in _SP_EXTRA_DF_EXCLUDE:
+        if tok not in base_x:
+            base_x.append(tok)
+        root_t = tok.split(".", 1)[0]
+        if root_t not in base_re:
+            base_re.append(root_t)
+    x_flags = " ".join(f"-x {t}" for t in base_x)
+    re_alt = "|".join(base_re)
+    return f"timeout 4 df -lPTk {x_flags} 2>/dev/null | awk 'NR>1 && $2 !~ /^({re_alt})/ {{print $1\"|\"$2\"|\"$3\"|\"$4\"|\"$5\"|\"$7}}'"
+
+def _build_rbytes_probe_expr(var_name, suffix):
+    parts = [f'getfattr --only-values -n "{p}.{suffix}" "{var_name}" 2>/dev/null' for p in _SP_XATTR_PREFIXES]
+    if "ceph" not in _SP_XATTR_PREFIXES:
+        parts.append(f'getfattr --only-values -n "ceph.{suffix}" "{var_name}" 2>/dev/null')
+    return " || ".join(parts) + " || true"
 FALLBACK_STORAGE_FACTS_PATH = str(
     _TELEM_PATHS.get("fallbackStorageFacts") or DEFAULT_STORAGE_FACTS_PATH
 )
@@ -158,7 +205,7 @@ if [ -f /etc/systemd/system/opl-net-hub.service ] || [ -f /lib/systemd/system/op
 fi
 
 echo "===SECTION:LOCAL_DF==="
-timeout 4 df -lPTk -x nfs -x nfs4 -x cifs -x smb3 -x ceph -x dfs -x fuse -x fuse.dfs -x fuse.sshfs -x autofs 2>/dev/null | awk 'NR>1 && $2 !~ /^(nfs|nfs4|cifs|smb|smb3|ceph|dfs|fuse|tmpfs|devtmpfs|overlay|squashfs|iso9660|autofs)/ {print $1"|"$2"|"$3"|"$4"|"$5"|"$7}'
+""" + _build_local_df_exclude_clause() + r"""
 
 echo "===SECTION:ZFS==="
 if command -v zfs >/dev/null 2>&1; then
@@ -260,6 +307,7 @@ SKIP_NAMES = {
     "home", "install", "lab-users", "sgeadmin", "clamav", "test", "work",
     "user_reports", "hash_verify", "duplicate_check", "opl-cloud", "jobs",
     "_legacy_archive",
+""" + (", ".join(repr(x) for x in _SP_EXTRA_SKIP_DIRS) + "," if _SP_EXTRA_SKIP_DIRS else "") + r"""
 }
 BASES = [
     ("/home", "/home"),
@@ -325,7 +373,7 @@ if [ -d "$MP" ] && command -v getfattr >/dev/null 2>&1; then
     [ -L "$d" ] && continue
     [ -d "$d" ] || continue
     bn=$(basename "$d")
-    rb=$(getfattr --only-values -n dfs.dir.rbytes "$d" 2>/dev/null || getfattr --only-values -n ceph.dir.rbytes "$d" 2>/dev/null || true)
+    rb=$(""" + _build_rbytes_probe_expr("$d", "dir.rbytes") + r""")
     if [ -n "$rb" ]; then
       echo "TOP|${bn}|${rb}"
     fi
@@ -336,12 +384,12 @@ if [ -d "$MP" ] && command -v getfattr >/dev/null 2>&1; then
         [ -L "$sd" ] && continue
         [ -d "$sd" ] || continue
         sbn=$(basename "$sd")
-        srb=$(getfattr --only-values -n dfs.dir.rbytes "$sd" 2>/dev/null || getfattr --only-values -n ceph.dir.rbytes "$sd" 2>/dev/null || true)
+        srb=$(""" + _build_rbytes_probe_expr("$sd", "dir.rbytes") + r""")
         if [ -n "$srb" ]; then
           echo "SUB|${subroot}|${sbn}|${srb}"
         fi
         if [ "$subroot" = "projects" ] || [ "$subroot" = "ext_projects" ]; then
-          sq=$(getfattr --only-values -n dfs.quota.max_bytes "$sd" 2>/dev/null || getfattr --only-values -n ceph.quota.max_bytes "$sd" 2>/dev/null || true)
+          sq=$(""" + _build_rbytes_probe_expr("$sd", "quota.max_bytes") + r""")
           if [ -n "$sq" ] && [ "$sq" != "0" ]; then
             echo "QUOTA|${subroot}|${sbn}|${sq}"
           fi
@@ -1151,6 +1199,7 @@ class AccountCleaner(object):
         "dfs",
         "dfs-fuse",
         "ceph-fuse",
+        *_SP_EXTRA_PROCESS_NAMES,
         "rpcbind",
         "rpc.statd",
         "rpc.mountd",
@@ -1331,6 +1380,7 @@ class AccountCleaner(object):
             r"/(?:home|data|data2|scratch|scratch-bulk|cache|gpu-node-01|Users)/(?:jobs/)?([a-zA-Z0-9_.-]+)(?:/([a-zA-Z0-9_.-]+))?",
             r"/pool/(?:%s)/([a-zA-Z0-9_.-]+)(?:/([a-zA-Z0-9_.-]+))?" % pool_alt,
             r"/mnt/(?:dfs_pool2|dfs_pool1|dfs/dfs_pool2_share)/([a-zA-Z0-9_.-]+)(?:/([a-zA-Z0-9_.-]+))?",
+            *_SP_EXTRA_MOUNT_REGEXES,
         ]
         for pat in patterns:
             for match in re.findall(pat, path_or_args):

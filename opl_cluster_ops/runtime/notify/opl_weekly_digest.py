@@ -175,7 +175,36 @@ def _build_drift_hosts() -> List[DriftHost]:
                 else ctrl_ips.get(alias)
                 or (str(edge_cfg.get("ip")) if alias == edge_cfg.get("host") else f"192.0.2.{10 + idx}")
             )
-            if alias.startswith("ctrl-"):
+            if isinstance(entry, dict) and (
+                "check_irq" in entry or "checkIrq" in entry or "expected_hw_modes" in entry or "expectedHwModes" in entry
+            ):
+                def _b(k1, k2, default=False):
+                    if k1 in entry: return bool(entry[k1])
+                    if k2 in entry: return bool(entry[k2])
+                    return default
+                modes_raw = entry.get("expected_hw_modes", entry.get("expectedHwModes", ("bond", "smart")))
+                hw_modes = tuple(str(m).strip() for m in modes_raw if str(m).strip()) if isinstance(modes_raw, (list, tuple)) else ("bond", "smart")
+                out.append(
+                    DriftHost(
+                        alias,
+                        ip,
+                        _b("check_irq", "checkIrq", True),
+                        _b("check_slurm", "checkSlurm", False),
+                        _b("check_pam_adopt", "checkPamAdopt", False),
+                        _b("check_idmap", "checkIdmap", False),
+                        _b("check_user_boundary", "checkUserBoundary", True),
+                        int(entry.get("expected_rmem", entry.get("expectedRmem", 33554432))),
+                        _b("check_rw_nfs", "checkRwNfs", False),
+                        _b("check_nfs_ra", "checkNfsRa", False),
+                        hw_modes,
+                        _b("check_archive_nfs_mg", "checkArchiveNfsMg", False),
+                        _b("check_edge_catalog_rbac", "checkEdgeCatalogRbac", False),
+                        _b("check_ctrl_ha_sync", "checkCtrlHaSync", False),
+                        _b("check_pcie_acs", "checkPcieAcs", False),
+                        _b("check_edge_ssd_offload", "checkEdgeSsdOffload", False),
+                    )
+                )
+            elif alias.startswith("ctrl-"):
                 out.append(DriftHost(alias, ip, True, False, False, False, False, 33554432, False, True, ("bond", "smart"), check_ctrl_ha_sync=True))
             elif alias.startswith("edge-"):
                 out.append(DriftHost(alias, ip, True, False, False, True, True, 16777216, True, True, ("bond", "smart"), check_edge_catalog_rbac=True, check_edge_ssd_offload=True))

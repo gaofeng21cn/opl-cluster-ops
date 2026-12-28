@@ -1063,7 +1063,10 @@ def write_sqsh_manifest_and_summary(dst_dir, prefix, src_label, shard_results, t
         "",
         "```bash",
         "# 1. 容器内直接只读挂载（论文/训练脚本零修改、零解压、零占本地盘）",
-        "apptainer exec --overlay \"$(pwd)/{}\":ro /pool/pool1p/shared/containers/alpine_3.20.sif ls /".format(sample_sqsh),
+        "apptainer exec --overlay \"$(pwd)/{}\":ro {} ls /".format(
+            sample_sqsh,
+            str((_CLUSTER_CFG.get("paths") or {}).get("defaultContainerImage") or "/pool/pool1p/shared/containers/alpine_3.20.sif"),
+        ),
         "",
         "# 2. 不解压毫秒检索文件明细（或访问内网检索门户 http://192.0.2.29:8088）",
         "zgrep -i \"<关键字>\" ./*.sqsh.index.tsv.gz",

@@ -2382,6 +2382,11 @@ PUBLIC_dfs_TOP_LABELS = {
     "shared": "公共数据集与基座模型 (shared)",
     "legacy_backup": "历史迁移备份区 (legacy_backup)",
 }
+_extra_pub_lbls = _STORAGE_PROBE_CFG.get("extraPublicTopLabels")
+if isinstance(_extra_pub_lbls, dict):
+    for _pk, _pv in _extra_pub_lbls.items():
+        if str(_pk).strip() and str(_pv).strip():
+            PUBLIC_dfs_TOP_LABELS[str(_pk).strip()] = str(_pv).strip()
 
 
 def parse_dfs_output(

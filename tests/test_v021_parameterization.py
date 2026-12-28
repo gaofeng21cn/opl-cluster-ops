@@ -120,6 +120,8 @@ class TestV021Parameterization(unittest.TestCase):
                     "extraProcessNames": ["customfs-daemon"],
                     "extraMountRegexes": [r"/mnt/custom_share/([a-zA-Z0-9_.-]+)"],
                     "publicItemsKey": "publicCustomfsItems",
+                    "sharedKeyPrefixes": ["customfs:alpha"],
+                    "extraPublicTopLabels": {"vendor_pub": "Vendor Pub"},
                 },
                 "diskFleet": {
                     "storageNodePrefixes": ["stor-alpha"],
@@ -151,7 +153,18 @@ class TestV021Parameterization(unittest.TestCase):
         (root / "configs" / "policies" / "digest-policy.json").write_text(
             json.dumps({
                 "schemaVersion": 1,
+                "weekly": {
+                    "cpuTierPrefixes": [
+                        {"label": "tier-a", "prefix": "cpu-alpha-"},
+                        {"label": "tier-b", "prefix": "cpu-beta-"},
+                    ]
+                },
                 "driftPatrol": {
+                    "allowedLocalUsers": ["vendor_ext"],
+                    "rwNfsSpecs": [
+                        {"tag": "alpha", "mount": "/mnt/alpha", "altMount": "/mnt/alpha_alt"},
+                        {"tag": "beta", "mount": "/mnt/beta", "altMount": "/mnt/beta"},
+                    ],
                     "hosts": [
                         {
                             "alias": "node-a",
@@ -235,6 +248,15 @@ class TestV021Parameterization(unittest.TestCase):
                 self.assertTrue(wd.DRIFT_HOSTS[0].check_ctrl_ha_sync)
                 self.assertTrue(wd.DRIFT_HOSTS[1].check_pcie_acs)
                 self.assertEqual(wd.DRIFT_HOSTS[1].expected_hw_modes, ("gpu", "bond", "smart"))
+                rendered_sh = wd._render_drift_probe_sh('for _spec in "dfs_pool2:/mnt/dfs_pool2:/wai_dfs_pool2_share" "dfs_pool1:/mnt/dfs_pool1:/mnt/dfs_pool1"; do _repo="/srv/opl-cluster"; opl-cluster-mgt-ha-sync; ip.startswith("192.0.2."); /pool/pool1p/shared/CATALOG; nobody|nfsnobody|opsadmin|ubuntu|sysadmin|slurm|install; done')
+                self.assertIn('"/srv/acme-lab"', rendered_sh)
+                self.assertIn("acmelab-mgt-ha-sync", rendered_sh)
+                self.assertIn("/pool/pool-alpha/shared/CATALOG", rendered_sh)
+                self.assertIn("vendor_ext", rendered_sh)
+
+                ca = _load_runtime_module("telemetry/opl_compute_attr.py", "_t_ca_v021")
+                self.assertTrue(any("custom_share" in p.pattern for p in ca.MEMBER_PATH_PATTERNS))
+                self.assertEqual(ccs.PUBLIC_dfs_TOP_LABELS.get("vendor_pub"), "Vendor Pub")
 
                 me = _load_runtime_module("opl_member_evidence.py", "_t_me_v021")
                 res = me.aggregate_sacct_text(

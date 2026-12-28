@@ -158,6 +158,16 @@ def _build_member_path_patterns() -> Tuple["re.Pattern[str]", ...]:
         joined = "|".join(re.escape(p) for p in pool_names)
         pats.append(re.compile(rf"/pool/(?:{joined})/([a-zA-Z0-9_.-]+)(?:/([a-zA-Z0-9_.-]+))?"))
     pats.append(re.compile(r"/mnt/(?:dfs_pool2|dfs_pool1|dfs/dfs_pool2_share)/([a-zA-Z0-9_.-]+)(?:/([a-zA-Z0-9_.-]+))?"))
+    try:
+        import opl_cluster_config as _occ  # type: ignore
+
+        _cfg2 = _occ.load_cluster_config()
+        _extra_mr = (((_cfg2.get("telemetry") or {}).get("storageProbe") or {}).get("extraMountRegexes") or [])
+        for _rx in _extra_mr:
+            if isinstance(_rx, str) and _rx.strip():
+                pats.append(re.compile(_rx.strip()))
+    except Exception:
+        pass
     return tuple(pats)
 
 

@@ -606,16 +606,23 @@ def build_weekly_markdown(
         else:
             avg_cpu = sum(v for _, v in cpu_util_7d) / len(cpu_util_7d)
         max_cpu = max(cpu_util_7d, key=lambda x: x[1])
-        tier_buckets: Dict[str, List[Tuple[str, float]]] = {"std": [], "xeon": [], "epyc": []}
+        _tier_cfg = ((_DIGEST_POLICY.get("weekly") or {}).get("cpuTierPrefixes")) if isinstance(_DIGEST_POLICY, dict) else None
+        if isinstance(_tier_cfg, list) and _tier_cfg:
+            _tier_specs = [
+                (str(t.get("label") or "").strip(), str(t.get("prefix") or "").strip())
+                for t in _tier_cfg
+                if isinstance(t, dict) and str(t.get("label") or "").strip() and str(t.get("prefix") or "").strip()
+            ]
+        else:
+            _tier_specs = [("std", "cpu-node-"), ("xeon", "cpu-compute-"), ("epyc", "cpu-bigmem-")]
+        tier_buckets: Dict[str, List[Tuple[str, float]]] = {lbl: [] for lbl, _ in _tier_specs}
         for n, v in cpu_util_7d:
-            if n.startswith("cpu-node-"):
-                tier_buckets["std"].append((n, v))
-            elif n.startswith("cpu-compute-"):
-                tier_buckets["xeon"].append((n, v))
-            elif n.startswith("cpu-bigmem-"):
-                tier_buckets["epyc"].append((n, v))
+            for lbl, pfx in _tier_specs:
+                if n.startswith(pfx):
+                    tier_buckets[lbl].append((n, v))
+                    break
         tier_parts: List[str] = []
-        for tk in ("std", "xeon", "epyc"):
+        for tk, _ in _tier_specs:
             items = tier_buckets[tk]
             if not items:
                 continue
@@ -754,10 +761,11 @@ def collect_weekly_report(prom_url: str = PROM_URL) -> Tuple[str, str]:
 
     stor_rows: List[Tuple[str, str]] = []
     try:
+        _fs_metric_pfx = str(((_CLUSTER_CFG.get("telemetry") or {}).get("hwMetricsFsAdapter") or {}).get("metricPrefix") or "opl_dfs").strip() or "opl_dfs"
         for pid, pspec in (_CLUSTER_CFG.get("storagePools") or {}).items():
             if not isinstance(pspec, dict) or pspec.get("readOnly"):
                 continue
-            rp = prom_query(f'max(opl_dfs_used_ratio{{pool="{pid}"}})', prom_url)
+            rp = prom_query(f'max({_fs_metric_pfx}_used_ratio{{pool="{pid}"}})', prom_url)
             if rp:
                 title_lbl = f"{pspec.get('shortTitle') or pid} ({pspec.get('mount') or ('/pool/' + str(pid))})"
                 stor_rows.append((title_lbl, f"{float(rp[0]['value'][1])*100:.1f}% 已用"))
@@ -1247,7 +1255,9 @@ if __EDGE_SSD__; then
   [ -n "$edge_ssd" ] || edge_ssd="ok"
 fi
 echo "RING=${ring_low:-ok} RING_SVC=${ring_svc} NET_SYSCTL=${net_sys} IRQ=${irq} SOFT=${nfs_soft} NFSV4_RW=${nfs_v4_rw} RW_NFS=${rw_nfs} NFS_RA=${nfs_ra} VIP_AS=${vip_as} VIP_YD=${vip_yd} PAM=${pam} NHC=${nhc} IDMAP=${idmap} PROLOG=${prolog} TASKPROLOG=${taskprolog} STORPOL=${storpol} LOCAL_ACCT=${local_acct} TUNNEL=${tunnel_v} CRON_LINGER=${cron_linger} HW_TIMERS=${hw_timers} OPL_CRON=${opl_cron} NFS_MG=${nfs_mg} CATALOG_PERM=${cat_perm} ARCH_IDX=${arch_idx} CTRL_HEAD=${ctrl_head} CTRL_DIRTY=${ctrl_dirty} CTRL_SCRIPTS=${ctrl_scripts} IPA_CANON=${ipa_canon} POOL_MOUNTS=${pool_mounts} PCIE_ACS=${pcie_acs} EDGE_SSD=${edge_ssd} EDGE_GUARD=${edge_guard} NFS_WB_HANG=${nfs_wb_hang}"
-""" \
+"""
+    probe = _render_drift_probe_sh(probe)
+    probe = probe \
    .replace("__PCIE_ACS__", "true" if item.check_pcie_acs else "false") \
    .replace("__EDGE_SSD__", "true" if item.check_edge_ssd_offload else "false") \
    .replace("__IRQ__", "true" if item.check_irq else "false") \
@@ -1284,17 +1294,68 @@ def check_one_host_drift(item: DriftHost, key_path: str) -> List[str]:
     return issues
 
 
+def _rw_nfs_specs() -> List[Dict[str, str]]:
+    raw = ((_DIGEST_POLICY.get("driftPatrol") or {}).get("rwNfsSpecs")) if isinstance(_DIGEST_POLICY, dict) else None
+    if isinstance(raw, list) and raw:
+        out = []
+        for item in raw:
+            if isinstance(item, dict) and item.get("tag") and item.get("mount"):
+                out.append({
+                    "tag": str(item["tag"]).strip(),
+                    "mount": str(item["mount"]).strip(),
+                    "altMount": str(item.get("altMount") or item["mount"]).strip(),
+                })
+        if out:
+            return out
+    return [
+        {"tag": "dfs_pool2", "mount": "/mnt/dfs_pool2", "altMount": "/wai_dfs_pool2_share"},
+        {"tag": "dfs_pool1", "mount": "/mnt/dfs_pool1", "altMount": "/mnt/dfs_pool1"},
+    ]
+
+
+def _render_drift_probe_sh(raw_sh: str) -> str:
+    specs = _rw_nfs_specs()
+    s0 = specs[0]
+    s1 = specs[1] if len(specs) > 1 else specs[0]
+    soft_alt = "|".join(s["mount"] for s in specs)
+    v4_alt = "|".join(dict.fromkeys([x for s in specs for x in (s["mount"], s["altMount"])]))
+    spec_tokens = " ".join(f'"{s["tag"]}:{s["mount"]}:{s["altMount"]}"' for s in specs)
+    ssh_user = str((_CTRL_CFG.get("defaultSshUser") or "opsadmin")).strip()
+    extra_users = list(((_DIGEST_POLICY.get("driftPatrol") or {}).get("allowedLocalUsers")) or [])
+    allow_users = list(dict.fromkeys(["nobody", "nfsnobody", ssh_user, "ubuntu", "sysadmin", "slurm", "install", *[str(u).strip() for u in extra_users if str(u).strip()]]))
+    allow_re = "|".join(re.escape(u) for u in allow_users if u)
+    cat_dir = str((_CLUSTER_CFG.get("paths") or {}).get("catalogDir") or "/pool/pool1p/shared/CATALOG").rstrip("/")
+    remote_repo = str(_CTRL_CFG.get("remoteRepoDir") or "/srv/opl-cluster").rstrip("/")
+    mgd_pfx = str(((_CTRL_CFG.get("haSync") or {}).get("managedScriptPrefix")) or _CLUSTER_CFG.get("clusterId") or "opl-cluster").strip()
+    lan_pfx = str((_CLUSTER_CFG.get("telemetry") or {}).get("lanSubnetPrefix") or "192.0.2.").strip()
+    sh = raw_sh
+    sh = sh.replace("(/mnt/dfs_pool2|/mnt/dfs_pool1)", f"({soft_alt})")
+    sh = sh.replace("(/mnt/dfs_pool2|/mnt/dfs_pool1|/wai_dfs_pool2_share)", f"({v4_alt})")
+    sh = sh.replace('"dfs_pool2:/mnt/dfs_pool2:/wai_dfs_pool2_share" "dfs_pool1:/mnt/dfs_pool1:/mnt/dfs_pool1"', spec_tokens)
+    sh = sh.replace('[ "$_tag" = "dfs_pool2" ] && vip_as="$_mvip"', f'[ "$_tag" = "{s0["tag"]}" ] && vip_as="$_mvip"')
+    sh = sh.replace('[ "$_tag" = "dfs_pool1" ] && vip_yd="$_mvip"', f'[ "$_tag" = "{s1["tag"]}" ] && vip_yd="$_mvip"')
+    sh = sh.replace("nobody|nfsnobody|opsadmin|ubuntu|sysadmin|slurm|install", allow_re)
+    sh = sh.replace("/pool/pool1p/shared/CATALOG", cat_dir)
+    sh = sh.replace('"/srv/opl-cluster"', f'"{remote_repo}"')
+    sh = sh.replace("opl-cluster-", f"{mgd_pfx}-")
+    sh = sh.replace('ip.startswith("192.0.2.")', f'ip.startswith("{lan_pfx}")')
+    return sh
+
+
 def collect_drift_report(key_path: str = DEFAULT_KEY) -> Tuple[List[str], str]:
     drifts: List[str] = []
-    vip_obs: Dict[str, List[str]] = {"dfs_pool2": [], "dfs_pool1": []}
+    specs = _rw_nfs_specs()
+    tag0 = specs[0]["tag"]
+    tag1 = specs[1]["tag"] if len(specs) > 1 else specs[0]["tag"]
+    vip_obs: Dict[str, List[str]] = {tag0: [], tag1: []}
     ctrl_heads: Dict[str, str] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         for item, (host_issues, kv) in zip(DRIFT_HOSTS, ex.map(lambda it: check_one_host_drift_raw(it, key_path), DRIFT_HOSTS)):
             drifts.extend(host_issues)
             if kv.get("VIP_AS") and kv["VIP_AS"] != "none":
-                vip_obs["dfs_pool2"].append(kv["VIP_AS"])
+                vip_obs[tag0].append(kv["VIP_AS"])
             if kv.get("VIP_YD") and kv["VIP_YD"] != "none":
-                vip_obs["dfs_pool1"].append(kv["VIP_YD"])
+                vip_obs[tag1].append(kv["VIP_YD"])
             if kv.get("CTRL_HEAD") and kv["CTRL_HEAD"] not in ("skip", "err", "unknown"):
                 ctrl_heads[item.alias] = kv["CTRL_HEAD"]
 
@@ -1306,7 +1367,9 @@ def collect_drift_report(key_path: str = DEFAULT_KEY) -> Tuple[List[str], str]:
         p_ping = subprocess.run(["scontrol", "ping"], capture_output=True, text=True, timeout=5)
         if "primary) at" in p_ping.stdout and "is UP" not in p_ping.stdout:
             drifts.append("slurmctld_primary_not_up")
-        if "backup)" in p_ping.stdout and "backup) at ctrl-02 is UP" not in p_ping.stdout and "DOWN" in p_ping.stdout:
+        _ctrl_hosts = list(_CTRL_CFG.get("hosts") or [])
+        _backup_host = str(_ctrl_hosts[1]).strip() if len(_ctrl_hosts) > 1 else "ctrl-02"
+        if "backup)" in p_ping.stdout and f"backup) at {_backup_host} is UP" not in p_ping.stdout and "DOWN" in p_ping.stdout:
             drifts.append("slurmctld_backup_down")
     except Exception:
         pass
@@ -1373,7 +1436,8 @@ def _fetch_member_rfiles(prom_url: str = PROM_URL) -> Dict[str, int]:
     if not prom_url:
         return {}
     try:
-        rows = prom_query('sum by (member) (opl_dfs_member_rfiles{slot=~"projects|ext_projects"})', base_url=prom_url)
+        _fs_pfx = str(((_CLUSTER_CFG.get("telemetry") or {}).get("hwMetricsFsAdapter") or {}).get("metricPrefix") or "opl_dfs").strip() or "opl_dfs"
+        rows = prom_query(f'sum by (member) ({_fs_pfx}_member_rfiles{{slot=~"projects|ext_projects"}})', base_url=prom_url)
         out: Dict[str, int] = {}
         for r in rows:
             m = str((r.get("metric") or {}).get("member") or "").strip().lower()

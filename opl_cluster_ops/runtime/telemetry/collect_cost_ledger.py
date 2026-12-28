@@ -240,8 +240,14 @@ def build_cost_ledger_payload(
             if not isinstance(sb, dict) or float(sb.get("usedGib") or 0.0) <= 0.0:
                 continue
             sb_skey = str(sb.get("sharedKey") or "")
-            # Skip shared dfs items when storage_facts already provided authoritative dfs readings
-            if storage_facts and (sb_skey.startswith(("dfs:dfs_pool2", "nfs:dfs_pool1")) or sb.get("volumeId") in ("vol-shared-pool1p", "vol-shared-pool2p")):
+            # Skip shared dfs items when storage_facts already provided authoritative readings
+            _sp_shared_pfx = tuple(
+                str(x).strip()
+                for x in (((_CLUSTER_CFG.get("telemetry") or {}).get("storageProbe") or {}).get("sharedKeyPrefixes") or ("dfs:dfs_pool2", "nfs:dfs_pool1"))
+                if str(x).strip()
+            )
+            _warm_vol_ids = {f"vol-shared-{pk}" for pk in warm_pkeys} | {"vol-shared-pool1p", "vol-shared-pool2p"}
+            if storage_facts and (sb_skey.startswith(_sp_shared_pfx) or sb.get("volumeId") in _warm_vol_ids):
                 continue
             dedup_k = sb_skey or str(sb.get("label") or "")
             if not dedup_k or dedup_k in existing_keys:

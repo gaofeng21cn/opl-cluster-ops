@@ -501,13 +501,13 @@ def build_ops_portal_overlays(
                 "enabled": True,
                 "filePath": disk_snap_path,
                 "timeoutSec": 4.0,
-                "staleThresholdSec": 691200.0,
+                "staleThresholdSec": 1200.0,
             },
             "opticalFleet": {
                 "enabled": True,
                 "filePath": opt_snap_path,
                 "timeoutSec": 4.0,
-                "staleThresholdSec": 691200.0,
+                "staleThresholdSec": 1200.0,
             },
         },
         "upstreams": {

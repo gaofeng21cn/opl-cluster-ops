@@ -200,6 +200,120 @@ def parse_gres_gpu_count(gres_raw: str) -> int:
     return total
 
 
+def expand_slurm_nodelist(expr: str) -> List[str]:
+    """Expands compact Slurm nodelist expressions like 'gpu-node-[01-03],gpu-node-05'."""
+    if not expr or expr in ("(null)", "N/A", "n/a"):
+        return []
+    tokens: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    for ch in str(expr).strip():
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            tok = "".join(buf).strip()
+            if tok:
+                tokens.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    last = "".join(buf).strip()
+    if last:
+        tokens.append(last)
+
+    out: List[str] = []
+    for tok in tokens:
+        m = re.match(r"^([^\[]+)\[([^\]]+)\](.*)$", tok)
+        if not m:
+            out.append(tok)
+            continue
+        prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+        for rng in body.split(","):
+            rng = rng.strip()
+            if "-" in rng:
+                lo_s, hi_s = rng.split("-", 1)
+                if lo_s.isdigit() and hi_s.isdigit():
+                    lo_i, hi_i = int(lo_s), int(hi_s)
+                    if lo_i <= hi_i and (hi_i - lo_i) <= 512:
+                        width = len(lo_s)
+                        for val in range(lo_i, hi_i + 1):
+                            out.append(f"{prefix}{str(val).zfill(width)}{suffix}")
+                        continue
+            out.append(f"{prefix}{rng}{suffix}")
+    return out
+
+
+def parse_gres_gpu_indices(gres_raw: str) -> List[int]:
+    """Extracts allocated physical GPU indices from Slurm GRES string like 'gpu:rtx3090:2(IDX:4-5)'."""
+    if not gres_raw or gres_raw in ("(null)", "N/A", "n/a"):
+        return []
+    indices: Set[int] = set()
+    for m in re.finditer(r"gpu[^)\s]*?\(IDX:([0-9,\-]+)\)", str(gres_raw), flags=re.IGNORECASE):
+        idx_expr = m.group(1).strip()
+        for part in idx_expr.split(","):
+            p = part.strip()
+            if not p:
+                continue
+            if "-" in p:
+                lo_s, hi_s = p.split("-", 1)
+                if lo_s.isdigit() and hi_s.isdigit():
+                    lo_i, hi_i = int(lo_s), int(hi_s)
+                    if 0 <= lo_i <= hi_i <= 64:
+                        indices.update(range(lo_i, hi_i + 1))
+            elif p.isdigit():
+                val = int(p)
+                if 0 <= val <= 64:
+                    indices.add(val)
+    return sorted(indices)
+
+
+def parse_scontrol_job_gpu_slots(scontrol_text: str) -> Dict[str, Dict[int, List[Dict[str, str]]]]:
+    """Parses `scontrol show job -d` output into node_id -> {gpu_idx -> [{userId, jobId, jobName}]}."""
+    out: Dict[str, Dict[int, List[Dict[str, str]]]] = {}
+    if not scontrol_text or "JobId=" not in scontrol_text:
+        return out
+    blocks = re.split(r"(?m)^(?=JobId=)", str(scontrol_text).strip())
+    for block in blocks:
+        b = block.strip()
+        if not b.startswith("JobId="):
+            continue
+        m_jid = re.search(r"\bJobId=(\S+)", b)
+        m_state = re.search(r"\bJobState=(\S+)", b)
+        m_user = re.search(r"\bUserId=([^\s(]+)", b)
+        if not (m_jid and m_state and m_user):
+            continue
+        st_up = m_state.group(1).strip().upper()
+        if st_up not in ("RUNNING", "R", "COMPLETING", "CG"):
+            continue
+        job_id = m_jid.group(1).strip()
+        user_id = m_user.group(1).strip()
+        if not user_id:
+            continue
+        m_jname = re.search(r"\bJobName=(\S+)", b)
+        job_name = m_jname.group(1).strip() if m_jname else ""
+        for ln in b.splitlines():
+            s = ln.strip()
+            if not s.startswith("Nodes="):
+                continue
+            m_ng = re.match(r"^Nodes=(\S+)\s+.*?\bGRES=(\S+)", s)
+            if not m_ng:
+                continue
+            g_indices = parse_gres_gpu_indices(m_ng.group(2))
+            if not g_indices:
+                continue
+            for nid in expand_slurm_nodelist(m_ng.group(1)):
+                node_slots = out.setdefault(nid, {})
+                for gidx in g_indices:
+                    slot_list = node_slots.setdefault(gidx, [])
+                    if not any(x.get("userId") == user_id and x.get("jobId") == job_id for x in slot_list):
+                        slot_list.append({"userId": user_id, "jobId": job_id, "jobName": job_name})
+    return out
+
+
 def infer_hardware_group(target_or_node: Dict[str, Any], gpus_count: int = 0, mem_total_gib: float = 0.0) -> str:
     explicit = str(target_or_node.get("hardwareGroup") or "").strip()
     if explicit in ("hw-accel", "hw-cpu-bigmem", "hw-cpu-node"):
@@ -234,7 +348,7 @@ def classify_gpu_slot_state(
     m_val = float(mem_used_mib) if isinstance(mem_used_mib, (int, float)) else 0.0
     t_val = float(mem_total_mib) if isinstance(mem_total_mib, (int, float)) and float(mem_total_mib) > 0 else 0.0
     vpct = (m_val / t_val * 100.0) if t_val > 0.0 else (100.0 if m_val >= GPU_HOLD_VRAM_MIN_MIB else 0.0)
-    is_free = (u_val < GPU_FREE_UTIL_MAX_PCT) and (vpct < GPU_FREE_VRAM_MAX_PCT)
+    is_free = (u_val < GPU_FREE_UTIL_MAX_PCT) and (vpct < GPU_FREE_VRAM_MAX_PCT) and (not has_active_owner_pid)
     if is_free:
         if is_slurm_reserved_slot:
             return "reserved"

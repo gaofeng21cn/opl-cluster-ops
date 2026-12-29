@@ -288,6 +288,25 @@ class TestPillarsAndCli(unittest.TestCase):
             # Refuses --apply without --yes
             self.assertNotEqual(cli_main(["sync", "--instance", str(Path(td) / "inst-s"), "--apply"]), 0)
 
+    def test_validate_allow_runtime_secrets_scopes_strictly_to_secrets_dir(self) -> None:
+        fake_pem = ("-----BEGIN " + "OPENSSH PRIVATE KEY-----\n" + "b3BlbnNzaC1rZXktdjEAAAA=\n" + "-----END " + "OPENSSH PRIVATE KEY-----\n")
+        with tempfile.TemporaryDirectory() as td:
+            inst = Path(td) / "inst-sec"
+            self.assertEqual(cli_main(["init", str(inst), "--profile", "s", "--cluster-id", "sec-lab", "--brand", "Sec Lab"]), 0)
+
+            sec_dir = inst / "secrets"
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            (sec_dir / "id_ed25519_test").write_text(fake_pem, encoding="utf-8")
+
+            # Default validate remains strictly fail-closed even for secrets/
+            self.assertEqual(cli_main(["validate", "--instance", str(inst)]), 1)
+            # Explicit --allow-runtime-secrets permits runtime keys inside secrets/ only
+            self.assertEqual(cli_main(["validate", "--instance", str(inst), "--allow-runtime-secrets"]), 0)
+
+            # Secret outside secrets/ MUST still fail even when --allow-runtime-secrets is enabled
+            (inst / "configs" / "leak.txt").write_text(fake_pem, encoding="utf-8")
+            self.assertEqual(cli_main(["validate", "--instance", str(inst), "--allow-runtime-secrets"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

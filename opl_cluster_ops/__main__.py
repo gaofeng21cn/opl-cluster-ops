@@ -29,6 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser("validate", help="Validate cluster.json, policies, inventory, and zero-secret rules")
     p_val.add_argument("--instance", default=None, help="Path to instance repo root or cluster.json")
+    p_val.add_argument(
+        "--allow-runtime-secrets",
+        action="store_true",
+        help="Skip the runtime secrets/ directory (only) when validating a live control-plane checkout",
+    )
 
     p_ren = sub.add_parser("render", help="Deterministically render Prometheus, Alertmanager, systemd, portal overlays, OOD, and HA configs")
     p_ren.add_argument("--instance", default=None, help="Path to instance repo root")
@@ -84,7 +89,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             force=bool(args.force),
         )
     if args.command == "validate":
-        return cmd_validate(args.instance)
+        return cmd_validate(args.instance, allow_runtime_secrets=bool(args.allow_runtime_secrets))
     if args.command == "render":
         return cmd_render(args.instance, args.out, check_only=bool(args.check))
     if args.command == "doctor":

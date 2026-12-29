@@ -1277,7 +1277,7 @@ if sample:
     sdr_txt = sample
 else:
     res = subprocess.run(
-        ["timeout", "5", "ipmitool", "sdr"],
+        ["timeout", "15", "ipmitool", "sdr"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
@@ -1304,12 +1304,13 @@ for raw_ln in sdr_txt.splitlines():
     mw = re.search(r"([-+]?\d+(?:\.\d+)?)\s*Watts\b", reading, re.I)
     if mw:
         wval = float(mw.group(1))
-        if 0.0 < wval <= 50000.0:
-            if re.search(r"^(?:total[ _-]*power|pwr[ _-]*consumption|sys(?:tem)?[ _-]*power)$", name, re.I):
+        if 0.0 <= wval <= 50000.0:
+            if wval > 0.0 and re.search(r"^(?:total[ _-]*power|pwr[ _-]*consumption|sys(?:tem)?[ _-]*power)$", name, re.I):
                 total_watts = wval
-            elif re.search(r"^(?:ps|psu)\d+[ _-]*(?:power|pwr|input|pin)$", name, re.I):
+            elif re.search(r"^(?:ps|psu)\d+[ _-]*(?:input[ _-]*)?(?:power|pwr|input|pin)$", name, re.I):
                 psu_watts_sum += wval
-                psu_watts_cnt += 1
+                if wval > 0.0:
+                    psu_watts_cnt += 1
         continue
     mt = re.search(r"([-+]?\d+(?:\.\d+)?)\s*degrees\s*C\b", reading, re.I)
     if mt:
@@ -1318,9 +1319,9 @@ for raw_ln in sdr_txt.splitlines():
             continue
         if re.search(r"(?:ps|psu)\d*[ _-]*inlet", name, re.I):
             psu_inlets.append(tval)
-        elif re.search(r"(?:^|[ _-])(inlet|ambient|intake|front[ _-]*temp|board[ _-]*inlet)(?:$|[ _-])", name, re.I):
+        elif re.search(r"^(?:inlet(?:[ _-]*temp(?:erature)?)?|ambient(?:[ _-]*temp(?:erature)?)?|intake(?:[ _-]*temp(?:erature)?)?|front(?:[ _-]*panel)?[ _-]*temp(?:erature)?|board[ _-]*inlet|sys(?:tem)?[ _-]*inlet)$", name, re.I):
             inlets.append(tval)
-        elif re.search(r"(?:^|[ _-])(outlet|exhaust|rear[ _-]*temp|board[ _-]*exhaust)(?:$|[ _-])", name, re.I):
+        elif re.search(r"^(?:outlet(?:[ _-]*temp(?:erature)?)?|exhaust(?:[ _-]*temp(?:erature)?)?|exit[ _-]*air[ _-]*temp(?:erature)?|rear[ _-]*temp(?:erature)?|(?:board|mb)[ _-]*(?:outlet|exhaust)(?:[ _-]*temp(?:erature)?)?)$", name, re.I):
             exhausts.append(tval)
 
 if total_watts is None and psu_watts_cnt > 0 and psu_watts_sum > 0.0:
@@ -1458,6 +1459,11 @@ self_test() {
   grep -q '^opl_ipmi_power_watts 850.0$' "${tmpd}/opl_ipmi.prom"
   grep -q '^opl_ipmi_inlet_temp_celsius 23.0$' "${tmpd}/opl_ipmi.prom"
   grep -q '^opl_ipmi_exhaust_temp_celsius 38.0$' "${tmpd}/opl_ipmi.prom"
+
+  OPL_HW_SAMPLE_IPMI=$'Front Panel Temp | 11 degrees C      | ok\nExit Air Temp    | 27 degrees C      | ok\nPS1 Input Power  | 549 Watts         | ok\nPS2 Input Power  | 540 Watts         | ok\nPS3 Input Power  | 0 Watts           | ok' collect_ipmi
+  grep -q '^opl_ipmi_power_watts 1089.0$' "${tmpd}/opl_ipmi.prom"
+  grep -q '^opl_ipmi_inlet_temp_celsius 11.0$' "${tmpd}/opl_ipmi.prom"
+  grep -q '^opl_ipmi_exhaust_temp_celsius 27.0$' "${tmpd}/opl_ipmi.prom"
 
   echo "PASS opl-hw-metrics-collector self-test: dfs, parallel smart, zfs, gpu(nvidia/ppu + xid ack), bond, optics DOM, ipmi power/thermal, and pro6000 stale cleanup verified."
 }

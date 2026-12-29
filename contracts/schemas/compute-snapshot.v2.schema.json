@@ -388,7 +388,32 @@
         "usedGib",
         "totalGib",
         "usedPct"
-      ]
+      ],
+      "properties": {
+        "missionTag": {
+          "type": "string"
+        },
+        "missionSummary": {
+          "type": "string"
+        },
+        "capacityState": {
+          "type": "string",
+          "enum": [
+            "healthy",
+            "elevated",
+            "high_watermark",
+            "critical",
+            "readonly"
+          ]
+        },
+        "nearFullOsds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guidance": {
+          "type": "string"
+        }
+      }
     },
     "userResource": {
       "type": "object",

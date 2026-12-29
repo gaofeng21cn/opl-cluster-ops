@@ -36,6 +36,7 @@ jobs:
           /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run weekly-digest --self-test
           /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run gpu-idle-patrol --self-test
           /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run archive-ctl --self-test
+          /tmp/opl-isolated-venv/bin/python3 -I -m opl_cluster_ops run slurm-nhc --self-test
           /tmp/opl-isolated-venv/bin/python3 -I - << 'PY'
           import subprocess, sys, tempfile
           from pathlib import Path

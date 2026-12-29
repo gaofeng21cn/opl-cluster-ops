@@ -1160,6 +1160,12 @@ def attach_pool_policy(vol, cfg_obj):
     role = cfg_obj.get("poolRole")
     if role:
         vol["poolRole"] = str(role)
+    mission_tag = cfg_obj.get("missionTag")
+    if mission_tag:
+        vol["missionTag"] = str(mission_tag)
+    mission_summary = cfg_obj.get("missionSummary")
+    if mission_summary:
+        vol["missionSummary"] = str(mission_summary)
     guidance = cfg_obj.get("guidance")
     if guidance:
         vol["guidance"] = str(guidance)
@@ -3871,6 +3877,38 @@ def run_self_test(cfg, cleaner):
     gn1_v2 = next(n for n in prom_v2["nodes"] if n["nodeId"] == "gpu-node-01")
     gn1_states = [g.get("usageState") or g.get("state") for g in gn1_v2["gpus"]]
     assert gn1_states == ["active", "active", "hold"], gn1_v2["gpus"]
+
+    # Four-tier storage capacityState decoupling & dynamic non-cross-pool guidance assertions
+    demo_bio_cfg = {
+        "poolRole": "bio_active",
+        "missionTag": "Bio & Multi-Omics Primary",
+        "missionSummary": "Dedicated multi-omics workspace.",
+        "readOnly": False,
+    }
+    v_bio_ok = contract_v2.enrich_storage_volume_v2(
+        attach_pool_policy({"id": "vol-bio-demo", "mount": "/pool/bio-demo", "usedGib": 651.0, "totalGib": 1000.0, "usedPct": 65.1}, demo_bio_cfg)
+    )
+    v_bio_elev = contract_v2.enrich_storage_volume_v2(
+        attach_pool_policy({"id": "vol-bio-demo", "mount": "/pool/bio-demo", "usedGib": 780.0, "totalGib": 1000.0, "usedPct": 78.0}, demo_bio_cfg)
+    )
+    v_bio_hw = contract_v2.enrich_storage_volume_v2(
+        attach_pool_policy({"id": "vol-bio-demo", "mount": "/pool/bio-demo", "usedGib": 860.0, "totalGib": 1000.0, "usedPct": 86.0}, demo_bio_cfg)
+    )
+    v_bio_nf = contract_v2.enrich_storage_volume_v2(
+        attach_pool_policy({"id": "vol-bio-demo", "mount": "/pool/bio-demo", "usedGib": 550.0, "totalGib": 1000.0, "usedPct": 55.0, "nearFullOsds": 1}, demo_bio_cfg)
+    )
+    v_bio_crit = contract_v2.enrich_storage_volume_v2(
+        attach_pool_policy({"id": "vol-bio-demo", "mount": "/pool/bio-demo", "usedGib": 930.0, "totalGib": 1000.0, "usedPct": 93.0}, demo_bio_cfg)
+    )
+    v_arch_ro = contract_v2.enrich_storage_volume_v2(
+        attach_pool_policy({"id": "vol-arch-demo", "mount": "/pool/archive", "usedGib": 950.0, "totalGib": 1000.0, "usedPct": 95.0}, {"poolRole": "cold_archive", "readOnly": True, "guidance": "Read-only archive"})
+    )
+    assert v_bio_ok["capacityState"] == "healthy" and v_bio_ok["missionTag"] == "Bio & Multi-Omics Primary", v_bio_ok
+    assert v_bio_elev["capacityState"] == "elevated" and "容量偏高" in v_bio_elev["guidance"], v_bio_elev
+    assert v_bio_hw["capacityState"] == "high_watermark" and "高水位限写" in v_bio_hw["guidance"], v_bio_hw
+    assert v_bio_nf["capacityState"] == "high_watermark", v_bio_nf
+    assert v_bio_crit["capacityState"] == "critical" and "临界禁写" in v_bio_crit["guidance"], v_bio_crit
+    assert v_arch_ro["capacityState"] == "readonly", v_arch_ro
 
     print("[collect-compute-status] SELF-TEST PASSED (synthetic fixture, Contract v2, >4000 PID sudo attribution, Prom cgroup_v2 & 10m GPU hold debounce OK).")
     return v2_payload

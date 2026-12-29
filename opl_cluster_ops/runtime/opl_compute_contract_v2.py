@@ -256,6 +256,50 @@ def classify_gpu_slot_state(
     return "active"
 
 
+STORAGE_ELEVATED_PCT = 75.0
+STORAGE_HIGH_WATERMARK_PCT = 85.0
+STORAGE_CRITICAL_PCT = 92.0
+VALID_STORAGE_CAPACITY_STATES = frozenset({"healthy", "elevated", "high_watermark", "critical", "readonly"})
+
+
+def classify_storage_capacity_state(
+    *,
+    used_pct: float,
+    read_only: bool = False,
+    pool_role: str = "",
+    near_full_osds: int = 0,
+    health_tag: str = "",
+) -> str:
+    """Authoritative 4-tier writable pool capacity state machine (decoupled from poolRole mission identity)."""
+    if read_only or pool_role == "cold_archive":
+        return "readonly"
+    pct = float(used_pct or 0.0)
+    if pct >= STORAGE_CRITICAL_PCT:
+        return "critical"
+    tag_l = str(health_tag or "").lower()
+    if pct >= STORAGE_HIGH_WATERMARK_PCT or int(near_full_osds or 0) > 0 or "nearfull" in tag_l or "near_full" in tag_l:
+        return "high_watermark"
+    if pct >= STORAGE_ELEVATED_PCT:
+        return "elevated"
+    return "healthy"
+
+
+def build_storage_guidance(capacity_state: str, mission_summary: str, fallback_guidance: str = "") -> str:
+    summary = str(mission_summary or "").strip()
+    fallback = str(fallback_guidance or "").strip()
+    if capacity_state == "readonly":
+        return fallback or summary
+    if not summary:
+        return fallback
+    if capacity_state == "critical":
+        return "临界禁写保护（≥92%）：冻结常规大体积写入，仅允许清理、压缩与归档迁出，直至水位回落至 85% 以下。" + summary
+    if capacity_state == "high_watermark":
+        return "高水位限写（≥85%）：暂停本区非紧急大体积新数据导入，仅保留在研任务增量产出；请优先向冷归档疏散或无损压缩，勿跨区写入另一业务池。" + summary
+    if capacity_state == "elevated":
+        return "容量偏高（仍可正常写入）：建议及时推进本区冷数据归档与无损压缩，避免逼近 85% 限写线。" + summary
+    return summary
+
+
 def enrich_storage_volume_v2(vol: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(vol)
     vol_id = str(out.get("id") or "").strip()
@@ -338,7 +382,35 @@ def enrich_storage_volume_v2(vol: Dict[str, Any]) -> Dict[str, Any]:
     out["onlineNodes"] = int(online_nodes) if isinstance(online_nodes, (int, float)) else None
     out["totalNodes"] = int(total_nodes) if isinstance(total_nodes, (int, float)) else None
     out["poolRole"] = pool_role
-    out["readOnly"] = bool(out.get("readOnly", pool_role == "cold_archive"))
+    read_only = bool(out.get("readOnly", pool_role == "cold_archive"))
+    out["readOnly"] = read_only
+
+    mission_tag = str(out.get("missionTag") or "").strip()
+    mission_summary = str(out.get("missionSummary") or "").strip()
+    if mission_tag:
+        out["missionTag"] = mission_tag
+    if mission_summary:
+        out["missionSummary"] = mission_summary
+
+    near_full_raw = out.get("nearFullOsds")
+    near_full_osds = int(near_full_raw) if isinstance(near_full_raw, (int, float)) and not isinstance(near_full_raw, bool) and int(near_full_raw) >= 0 else 0
+    if near_full_raw is not None:
+        out["nearFullOsds"] = near_full_osds
+
+    cap_state = classify_storage_capacity_state(
+        used_pct=out["usedPct"],
+        read_only=read_only,
+        pool_role=pool_role,
+        near_full_osds=near_full_osds,
+        health_tag=health_tag,
+    )
+    out["capacityState"] = cap_state
+
+    raw_guidance = str(out.get("guidance") or "").strip()
+    computed_guidance = build_storage_guidance(cap_state, mission_summary, fallback_guidance=raw_guidance)
+    if computed_guidance:
+        out["guidance"] = computed_guidance
+
     if not out.get("label"):
         out["label"] = "%s (%s)" % (short_title, cap_label)
     return out

@@ -94,7 +94,7 @@ def build_disk_fleet_v1(
         "schemaVersion": 1,
         "collectedAt": now_iso,
         "collectorHost": eff_collector,
-        "cadence": {"interval": "weekly", "scheduleLabel": "Weekly Monday Patrol", "notifyMode": "on_action_or_delta"},
+        "cadence": {"interval": "5m", "scheduleLabel": "Every 5m Auto Patrol", "notifyMode": "on_unacked_or_delta"},
         "summary": {
             "nodesTotal": len(nodes_out),
             "nodesScanned": sum(1 for n in nodes_out if n["scanOk"]),
@@ -211,7 +211,7 @@ def build_optical_fleet_v1(
         "generationEpoch": max(1, int(generation_epoch)),
         "collectedAt": now_iso,
         "collectorHost": eff_collector,
-        "cadence": {"interval": "weekly", "scheduleLabel": "Weekly Monday DOM Patrol", "notifyMode": "on_action_or_delta"},
+        "cadence": {"interval": "5m", "scheduleLabel": "Every 5m Auto DOM Patrol", "notifyMode": "on_unacked_or_delta"},
         "summary": {
             "switchesTotal": len(switches_out),
             "switchesDirectCount": direct_cnt,

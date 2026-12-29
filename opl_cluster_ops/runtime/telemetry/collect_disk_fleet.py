@@ -101,12 +101,17 @@ VERDICT_LABELS_ZH: Dict[str, str] = {
 # these annotations attach verified RMA ticket badges, OEM part numbers, and chassis-specific operational SOPs.
 KNOWN_SERIAL_ANNOTATIONS: Dict[str, Dict[str, Any]] = dict((((_CLUSTER_CFG.get("telemetry") or {}).get("diskFleet") or {}).get("knownSerialAnnotations")) or {})
 
-# Explicit offline ZFS drives that MUST NEVER receive blocking in-band SCSI commands.
+# Explicit offline ZFS drives that MUST NEVER receive blocking in-band SCSI commands while offline.
 PROTECTED_OFFLINE_DRIVES: Dict[str, List[Dict[str, Any]]] = dict((((_CLUSTER_CFG.get("telemetry") or {}).get("diskFleet") or {}).get("protectedOfflineDrives")) or {})
 
 # Storage hosts authenticating via unified default SSH user + passwordless `sudo -n`.
 SUDO_SSH_HOSTS: Set[str] = {str(h).strip() for h in (_TELEM_CFG.get("sudoSshHosts") or []) if str(h).strip()}
 _DISK_FLEET_CFG: Dict[str, Any] = dict((_TELEM_CFG.get("diskFleet") or {})) if isinstance(_TELEM_CFG.get("diskFleet"), dict) else {}
+DISABLED_BAYS: Dict[str, Dict[str, str]] = {
+    str(h).strip(): {str(k).strip(): str(v).strip() for k, v in (bmap or {}).items()}
+    for h, bmap in ((_DISK_FLEET_CFG.get("disabledBays") or {}).items())
+    if str(h).strip() and isinstance(bmap, dict)
+}
 STORAGE_NODE_PREFIXES: Tuple[str, ...] = tuple(str(x).strip() for x in (_DISK_FLEET_CFG.get("storageNodePrefixes") or ["stor-dfs"]) if str(x).strip()) or ("stor-dfs",)
 LVM_OSD_KEYWORDS: Tuple[str, ...] = tuple(str(x).strip().lower() for x in (_DISK_FLEET_CFG.get("lvmKeywords") or ["ceph", "dfs", "osd"]) if str(x).strip()) or ("ceph", "dfs", "osd")
 EXTRA_BMC_FALLBACK_USERS: Tuple[str, ...] = tuple(str(x).strip() for x in (_DISK_FLEET_CFG.get("extraBmcFallbackUsers") or []) if str(x).strip())
@@ -129,6 +134,7 @@ STORCLI_TARGET = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else ("/c0/eal
 _LVM_KEYWORDS = tuple(k for k in ((sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "ceph,dfs,osd").lower().split(",")) if k)
 _STOR_NODE_PREFIXES = tuple(p for p in ((sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else "stor-dfs").split(",")) if p)
 _EXTRA_BMC_USERS = tuple(u for u in ((sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "").split(",")) if u)
+PROT_DEVS = set((sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else "").split(",")) - {""}
 
 def which(cmd):
     for p in ("/usr/sbin", "/sbin", "/usr/bin", "/bin", "/opt/MegaRAID/storcli", "/usr/local/sbin", "/usr/local/bin"):
@@ -313,26 +319,45 @@ def smartctl_json(args, timeout_sec=5):
             return None
     return data
 
+def collect_bad_phy_bays():
+    dmesg_bin = which("dmesg")
+    if not dmesg_bin:
+        return []
+    rc, out, _ = run_bounded([dmesg_bin], 4)
+    if rc != 0 or not out:
+        return []
+    bad = set()
+    for m in re.finditer(r"phy\s+bad\s+for\s+slot\s+(\d+)", out, re.IGNORECASE):
+        bad.add(int(m.group(1)))
+    return sorted(bad)
+
+blocks = collect_block_inventory()
+zpool_map, zpool_unavail = collect_zpool_map()
+storcli_ctrls, storcli_dids = collect_storcli_map()
+bad_phy_bays = collect_bad_phy_bays()
+
+for u in zpool_unavail:
+    if u.get("base"):
+        SKIP_DEVS.add(u["base"])
+
 def is_block_offline(dev_name):
     if dev_name in SKIP_DEVS or ("/dev/" + dev_name) in SKIP_DEVS:
         return True
     st_path = "/sys/block/%s/device/state" % dev_name
+    st = ""
     if os.path.isfile(st_path):
         try:
             st = open(st_path, "r").read().strip().lower()
             if st in ("offline", "transport-offline", "blocked", "deleted"):
                 return True
         except Exception:
-            pass
+            st = ""
+    if dev_name in PROT_DEVS or ("/dev/" + dev_name) in PROT_DEVS:
+        z_st = str((zpool_map.get(dev_name) or {}).get("state") or "").upper()
+        if st == "running" and z_st == "ONLINE":
+            return False
+        return True
     return False
-
-blocks = collect_block_inventory()
-zpool_map, zpool_unavail = collect_zpool_map()
-storcli_ctrls, storcli_dids = collect_storcli_map()
-
-for u in zpool_unavail:
-    if u.get("base"):
-        SKIP_DEVS.add(u["base"])
 
 direct_tasks = []
 megaraid_anchor = None
@@ -484,6 +509,7 @@ out_obj = {
     "storcliControllers": storcli_ctrls,
     "storcliDids": storcli_dids,
     "zpoolUnavail": zpool_unavail,
+    "badPhyBays": bad_phy_bays,
     "virtualDisks": virtual_disks_meta,
     "rawDrives": results,
 }
@@ -570,6 +596,7 @@ def probe_one_node_redfish_storage(
         "hotsparesReady": None,
         "raidOccupiedBays": [],
         "raidDriveCount": 0,
+        "anyRebuilding": False,
     }
     if not bmc_ip or not creds:
         return empty
@@ -604,6 +631,7 @@ def probe_one_node_redfish_storage(
     has_raid_ctrl = False
     raid_drive_count = 0
     raid_occupied_bays: List[int] = []
+    any_rebuilding = False
 
     for m in storage_col.get("Members") or []:
         if not isinstance(m, dict):
@@ -650,6 +678,19 @@ def probe_one_node_redfish_storage(
             life_left = d_data.get("PredictedMediaLifeLeftPercent")
             fail_pred = bool(d_data.get("FailurePredicted", False))
 
+            ops = d_data.get("Operations") if isinstance(d_data.get("Operations"), list) else []
+            rebuilding = False
+            rebuild_pct: Optional[int] = None
+            for op in ops:
+                if not isinstance(op, dict):
+                    continue
+                op_name = str(op.get("OperationName") or "").strip().lower()
+                if any(k in op_name for k in ("rebuild", "copyback", "replace")):
+                    rebuilding = True
+                    pct_v = op.get("PercentageComplete")
+                    if isinstance(pct_v, (int, float)):
+                        rebuild_pct = max(0, min(100, int(round(float(pct_v)))))
+
             m_bay = re.search(r"Disk\.(?:Bay|Direct)\.(\d+)", did_raw, re.I)
             bay_num = int(m_bay.group(1)) if m_bay else None
 
@@ -657,7 +698,17 @@ def probe_one_node_redfish_storage(
                 raid_drive_count += 1
                 if bay_num is not None:
                     raid_occupied_bays.append(bay_num)
-                if hs_type.lower() not in ("none", "", "null") and state.lower() == "standby" or hs_type.lower() in ("global", "dedicated"):
+                if rebuilding:
+                    any_rebuilding = True
+                is_ready_hs = (
+                    not rebuilding
+                    and state.lower() not in ("disabled", "absent", "unavailableoffline", "standbyoffline")
+                    and (
+                        hs_type.lower() in ("global", "dedicated")
+                        or (hs_type.lower() not in ("none", "", "null") and state.lower() in ("standby", "enabled"))
+                    )
+                )
+                if is_ready_hs:
                     raid_hs_total += 1
                 slot_lbl = f"Slot {bay_num}" if bay_num is not None else did_raw.split(":")[0]
             else:
@@ -677,6 +728,8 @@ def probe_one_node_redfish_storage(
                 "hotspareType": hs_type,
                 "health": health,
                 "state": state,
+                "rebuilding": rebuilding,
+                "rebuildPct": rebuild_pct,
                 "wearPct": max(0, 100 - int(round(float(life_left)))) if isinstance(life_left, (int, float)) else None,
                 "failurePredicted": fail_pred,
                 "controllerName": c_name,
@@ -694,6 +747,7 @@ def probe_one_node_redfish_storage(
         "hotsparesReady": raid_hs_total if has_raid_ctrl else None,
         "raidOccupiedBays": sorted(set(raid_occupied_bays)),
         "raidDriveCount": raid_drive_count,
+        "anyRebuilding": any_rebuilding,
     }
 
 
@@ -743,6 +797,7 @@ def parse_smartctl_json_metrics(
             "recentUnc7d": False,
             "crcErrors": 0,
             "nvmeCritWarning": 0,
+            "inbandSmartVerified": False,
         }
 
     dev_info = smart_obj.get("device") if isinstance(smart_obj.get("device"), dict) else {}
@@ -944,6 +999,7 @@ def parse_smartctl_json_metrics(
         "recentUnc7d": recent_unc_7d,
         "crcErrors": crc_errors,
         "nvmeCritWarning": nvme_crit,
+        "inbandSmartVerified": bool(has_ata or has_scsi or isinstance(nvme_log, dict)),
     }
 
 
@@ -952,7 +1008,10 @@ def evaluate_drive_verdict(
     *,
     array_offline: bool = False,
     redfish_health: str = "",
+    redfish_state: str = "",
     redfish_failure_predicted: bool = False,
+    rebuilding: bool = False,
+    rebuild_pct: Optional[int] = None,
 ) -> Tuple[str, List[str]]:
     """Evaluates 4-tier empirical drive verdict (`replace_now`, `replace_preventive`, `watch`, `healthy`).
 
@@ -994,38 +1053,55 @@ def evaluate_drive_verdict(
     if redfish_health == "CRITICAL":
         escalate("replace_now", "带外 BMC Redfish 报告物理盘严重故障 (CRITICAL)")
 
+    eff_unc = max(rep_unc, media_unc) if proto != "SAS" else media_unc
+    pending_reported_detail = False
     if pending > 0:
-        if pending >= 8 or media_unc > 0 or realloc > 0:
+        if pending >= 8 or eff_unc > 0 or realloc > 0:
+            pending_reported_detail = True
             escalate(
                 "replace_now",
-                f"驻留待决/不可纠正坏扇区 {pending} 个 (重映射 {realloc} · 累计介质 UNC {media_unc})",
+                f"驻留待决/不可纠正坏扇区 {pending} 个 (重映射 {realloc} · 累计介质 UNC {eff_unc})",
             )
         else:
             escalate("replace_preventive", f"出现待决扇区 {pending} 个，存在介质读穿风险")
 
+    if redfish_state.strip().lower() == "standbyoffline":
+        escalate("replace_preventive", "带外 RAID 控制器已置为 StandbyOffline (Foreign 隔离待顺序换盘)")
+
+    inband_clean = (
+        bool(metrics.get("inbandSmartVerified"))
+        and smart_passed is True
+        and realloc == 0
+        and pending == 0
+        and eff_unc == 0
+        and not recent_unc
+        and nvme_crit == 0
+    )
     if redfish_failure_predicted:
-        escalate("replace_preventive", "带外 BMC Redfish 触发介质故障预警 (FailurePredicted)")
+        if inband_clean:
+            escalate("watch", "带外 BMC Redfish 保留历史预警位 (FailurePredicted)，带内 SMART 实测 0 坏道")
+        else:
+            escalate("replace_preventive", "带外 BMC Redfish 触发介质故障预警 (FailurePredicted)")
 
     if recent_unc:
-        escalate("replace_preventive", f"近 7 天 (168h 通电窗口) 内新发介质不可纠正错误 (累计 UNC {media_unc})")
+        escalate("replace_preventive", f"近 7 天 (168h 通电窗口) 内新发介质不可纠正错误 (累计 UNC {eff_unc})")
 
     if proto == "SAS":
         if media_unc > 0:
             escalate("replace_preventive", f"SAS 读写校验不可纠正错误 {media_unc} 次")
         if realloc >= 500:
             escalate("replace_preventive", f"SAS 增长缺陷列表高达 {realloc} 项 (>= 500 预防换盘阈值)")
-        elif realloc >= 10:
+        elif realloc >= 10 and not pending_reported_detail:
             escalate("watch", f"SAS 增长缺陷列表 {realloc} 项 (当前 0 未纠正错误)")
     else:
         if realloc >= 100:
             escalate("replace_preventive", f"重映射扇区数 (Attr 5) 达 {realloc} 个 (>= 100 预防换盘阈值)")
-        elif realloc >= 1:
+        elif realloc >= 1 and not pending_reported_detail:
             escalate("watch", f"历史静态重映射扇区 {realloc} 个 (近期零新增)")
 
-        eff_unc = max(rep_unc, media_unc)
         if eff_unc >= 50:
             escalate("replace_preventive", f"累计介质不可纠正错误 (UNC) 达 {eff_unc} 次 (>= 50 预防换盘阈值)")
-        elif eff_unc >= 1:
+        elif eff_unc >= 1 and not pending_reported_detail:
             escalate("watch", f"历史介质 UNC 记录 {eff_unc} 次 (近 7 天零新增)")
 
     if isinstance(wear_pct, int):
@@ -1041,6 +1117,10 @@ def evaluate_drive_verdict(
         temp_warn = 68 if media in ("SSD", "NVMe") else 55
         if temp_c >= temp_warn:
             escalate("watch", f"盘体运行温度偏高 ({temp_c} °C >= {temp_warn} °C)")
+
+    if rebuilding:
+        pct_note = f" ({rebuild_pct}%)" if isinstance(rebuild_pct, int) else ""
+        escalate("watch", f"RAID 阵列后台重建同步中{pct_note}")
 
     if crc >= 100 and verdict == "healthy":
         escalate("watch", f"接口 UDMA CRC 计数 {crc} 次 (属线缆/背板信号抖动，非盘体介质坏块)")
@@ -1097,8 +1177,9 @@ def probe_one_host_ssh(
     nid = str(node_meta["id"])
     ip = str(node_meta.get("ip") or "").strip()
     cfg_skip = [str(x).replace("/dev/", "") for x in (((_TELEM_CFG.get("hardwareSafety") or {}).get("smartSkipDevices") or {}).get(nid) or [])]
-    prot_skip = [d["device"].replace("/dev/", "") for d in PROTECTED_OFFLINE_DRIVES.get(nid, [])]
-    skip_arg = ",".join(sorted(set(cfg_skip) | set(prot_skip)))
+    prot_skip = [d["device"].replace("/dev/", "") for d in PROTECTED_OFFLINE_DRIVES.get(nid, []) if d.get("device")]
+    skip_arg = ",".join(sorted(set(cfg_skip)))
+    prot_arg = ",".join(sorted(set(prot_skip)))
     storcli_target = str(STORCLI_TARGET_OVERRIDES.get(nid) or "/call/eall/sall")
     lvm_kw_arg = ",".join(LVM_OSD_KEYWORDS)
     stor_pfx_arg = ",".join(STORAGE_NODE_PREFIXES)
@@ -1106,7 +1187,7 @@ def probe_one_host_ssh(
 
     if ip in local_ips or nid == os.uname().nodename.split(".")[0]:
         rc, out_s, err_s = _exec_probe_argv(
-            [sys.executable, "-c", REMOTE_PROBE_PY, nid, skip_arg, storcli_target, lvm_kw_arg, stor_pfx_arg, bmc_users_arg],
+            [sys.executable, "-c", REMOTE_PROBE_PY, nid, skip_arg, storcli_target, lvm_kw_arg, stor_pfx_arg, bmc_users_arg, prot_arg],
             is_ssh=False,
             timeout_sec=timeout_sec,
         )
@@ -1130,16 +1211,16 @@ def probe_one_host_ssh(
         if nid in SUDO_SSH_HOSTS:
             argv = base_ssh + [
                 f"{DEFAULT_SSH_USER}@{ip}",
-                f"sudo -n python3 - {shlex.quote(nid)} {shlex.quote(skip_arg)} {shlex.quote(storcli_target)} {shlex.quote(lvm_kw_arg)} {shlex.quote(stor_pfx_arg)} {shlex.quote(bmc_users_arg)}",
+                f"sudo -n python3 - {shlex.quote(nid)} {shlex.quote(skip_arg)} {shlex.quote(storcli_target)} {shlex.quote(lvm_kw_arg)} {shlex.quote(stor_pfx_arg)} {shlex.quote(bmc_users_arg)} {shlex.quote(prot_arg)}",
             ]
             rc, out_s, err_s = _exec_probe_argv(argv, is_ssh=True, timeout_sec=timeout_sec)
         else:
-            argv = base_ssh + [f"root@{ip}", "python3", "-", nid, skip_arg, storcli_target, lvm_kw_arg, stor_pfx_arg, bmc_users_arg]
+            argv = base_ssh + [f"root@{ip}", "python3", "-", nid, skip_arg, storcli_target, lvm_kw_arg, stor_pfx_arg, bmc_users_arg, prot_arg]
             rc, out_s, err_s = _exec_probe_argv(argv, is_ssh=True, timeout_sec=timeout_sec)
             if rc == 255 and DEFAULT_SSH_USER != "root":
                 argv_fb = base_ssh + [
                     f"{DEFAULT_SSH_USER}@{ip}",
-                    f"sudo -n python3 - {shlex.quote(nid)} {shlex.quote(skip_arg)} {shlex.quote(storcli_target)} {shlex.quote(lvm_kw_arg)} {shlex.quote(stor_pfx_arg)} {shlex.quote(bmc_users_arg)}",
+                    f"sudo -n python3 - {shlex.quote(nid)} {shlex.quote(skip_arg)} {shlex.quote(storcli_target)} {shlex.quote(lvm_kw_arg)} {shlex.quote(stor_pfx_arg)} {shlex.quote(bmc_users_arg)} {shlex.quote(prot_arg)}",
                 ]
                 rc, out_s, err_s = _exec_probe_argv(argv_fb, is_ssh=True, timeout_sec=timeout_sec)
 
@@ -1180,10 +1261,30 @@ def assemble_node_disk_entry(
     drives: List[Dict[str, Any]] = []
     protected_pools_remaining: Dict[str, int] = {}
 
-    # 1. Protected known-offline ZFS drives (never touched with blocking SCSI I/O)
+    live_scanned_devs: Set[str] = set()
+    live_scanned_serials: Set[str] = set()
+    for ritem in host_probe.get("rawDrives") or []:
+        if not isinstance(ritem, dict):
+            continue
+        d_raw = str(ritem.get("device") or "").strip()
+        if d_raw:
+            live_scanned_devs.add(d_raw)
+            live_scanned_devs.add(d_raw.replace("/dev/", ""))
+        sm_obj = ritem.get("smart") if isinstance(ritem.get("smart"), dict) else {}
+        ls_obj = ritem.get("lsblk") if isinstance(ritem.get("lsblk"), dict) else {}
+        sn_live = str(sm_obj.get("serial_number") or ls_obj.get("serial") or "").strip().upper()
+        if sn_live:
+            live_scanned_serials.add(sn_live)
+
+    # 1. Protected known-offline ZFS drives (skipped automatically once replaced & online in rawDrives)
     for pdrv in PROTECTED_OFFLINE_DRIVES.get(nid, []):
         sn = str(pdrv["serial"]).strip()
         sn_up = sn.upper()
+        pdev = str(pdrv.get("device") or "").strip()
+        if (pdev and (pdev in live_scanned_devs or pdev.replace("/dev/", "") in live_scanned_devs)) or (
+            sn_up and sn_up in live_scanned_serials
+        ):
+            continue
         seen_serials.add(sn_up)
         zpool_name = str(pdrv.get("zfsPool") or "").strip()
         if zpool_name:
@@ -1195,7 +1296,7 @@ def assemble_node_disk_entry(
             {
                 "id": f"{nid}:{pdrv['slot']}",
                 "slot": str(ann.get("slotOverride") or pdrv["slot"]),
-                "device": str(pdrv.get("device") or ""),
+                "device": pdev,
                 "protocol": str(pdrv.get("protocol") or "SATA"),
                 "media": str(pdrv.get("media") or "HDD"),
                 "model": str(pdrv.get("model") or ""),
@@ -1301,10 +1402,20 @@ def assemble_node_disk_entry(
         else:
             slot_str = dev_str or f"Slot {idx_r}"
 
+        is_rf_rebuilding = bool((rf_match or {}).get("rebuilding", False))
+        rf_rebuild_pct = (rf_match or {}).get("rebuildPct")
         role_str = str(ann.get("roleOverride") or ritem.get("roleHint") or "").strip()
-        if rf_match and rf_match.get("hotspareType", "None").lower() in ("global", "dedicated"):
+        if (
+            rf_match
+            and not is_rf_rebuilding
+            and str(rf_match.get("state") or "").lower() not in ("disabled", "absent", "standbyoffline")
+            and rf_match.get("hotspareType", "None").lower() in ("global", "dedicated")
+        ):
             if "热备" not in role_str:
                 role_str = f"RAID 全局热备盘 ({rf_match['hotspareType']})"
+        if is_rf_rebuilding and "重建" not in role_str:
+            pct_s = f" {rf_rebuild_pct}%" if isinstance(rf_rebuild_pct, int) else ""
+            role_str = f"{role_str} · 重建中{pct_s}".strip(" ·")
 
         if metrics["wearPct"] is None and rf_match and isinstance(rf_match.get("wearPct"), int):
             metrics["wearPct"] = rf_match["wearPct"]
@@ -1316,7 +1427,10 @@ def assemble_node_disk_entry(
             metrics,
             array_offline=storcli_bad,
             redfish_health=str((rf_match or {}).get("health") or ""),
+            redfish_state=str((rf_match or {}).get("state") or ""),
             redfish_failure_predicted=bool((rf_match or {}).get("failurePredicted", False)),
+            rebuilding=is_rf_rebuilding,
+            rebuild_pct=rf_rebuild_pct if isinstance(rf_rebuild_pct, int) else None,
         )
 
         cap_b = metrics.get("capacityBytes") or (rf_match or {}).get("capacityBytes")
@@ -1424,7 +1538,7 @@ def assemble_node_disk_entry(
             }
         )
 
-    # 5. Hot-Spare Coverage Audit on Large Hardware RAID6 Arrays (>= 20 bays with 0 hot-spares)
+    # 5. Hot-Spare Coverage Audit on Large Hardware RAID6 Arrays (>= 20 bays with 0 hot-spares & usable empty bay)
     storcli_hs = sum(int(c.get("hotspares") or 0) for c in (host_probe.get("storcliControllers") or []))
     rf_hs = redfish_probe.get("hotsparesReady")
     inband_hs = sum(1 for d in drives if "热备" in str(d.get("role") or ""))
@@ -1437,16 +1551,28 @@ def assemble_node_disk_entry(
     else:
         hotspares_ready = None
 
+    disabled_bay_nums: Set[int] = set()
+    for b_bad in host_probe.get("badPhyBays") or []:
+        if isinstance(b_bad, int) or str(b_bad).isdigit():
+            disabled_bay_nums.add(int(b_bad))
+    for b_cfg in (DISABLED_BAYS.get(nid) or {}).keys():
+        m_b = re.search(r"(\d+)", str(b_cfg))
+        if m_b:
+            disabled_bay_nums.add(int(m_b.group(1)))
+
     mr_drives = [d for d in drives if str(d.get("device") or "").startswith("megaraid,")]
-    if len(mr_drives) >= 20 and (hotspares_ready or 0) == 0:
-        occ_bays = set(redfish_probe.get("raidOccupiedBays") or [])
-        if not occ_bays:
-            for d in mr_drives:
-                m_s = re.search(r"Slot\s*(\d+)", str(d.get("slot") or ""))
-                if m_s:
-                    occ_bays.add(int(m_s.group(1)))
-        missing_bays = [b for b in range(0, 24) if b not in occ_bays]
-        empty_slot_num = missing_bays[0] if missing_bays else 23
+    any_rebuilding = bool(redfish_probe.get("anyRebuilding", False)) or any(
+        "重建" in str(d.get("role") or "") for d in mr_drives
+    )
+    occ_bays = set(redfish_probe.get("raidOccupiedBays") or [])
+    if not occ_bays:
+        for d in mr_drives:
+            m_s = re.search(r"Slot\s*(\d+)", str(d.get("slot") or ""))
+            if m_s:
+                occ_bays.add(int(m_s.group(1)))
+    missing_bays = [b for b in range(0, 24) if b not in occ_bays and b not in disabled_bay_nums]
+    if len(mr_drives) >= 20 and (hotspares_ready or 0) == 0 and missing_bays and not any_rebuilding:
+        empty_slot_num = missing_bays[0]
         empty_slot_lbl = f"Slot {empty_slot_num}"
         has_urgent_sibling = any(d["verdict"] == "replace_now" for d in mr_drives)
         drives.append(
@@ -1724,9 +1850,9 @@ def build_fleet_snapshot(
         "collectedAt": collected_at,
         "collectorHost": collector_host,
         "cadence": {
-            "interval": "weekly",
-            "scheduleLabel": "每周一 08:30 自动巡检",
-            "notifyMode": "on_action_or_delta",
+            "interval": "5m",
+            "scheduleLabel": "每 5 分钟自动巡检",
+            "notifyMode": "on_unacked_or_delta",
         },
         "summary": {
             "nodesTotal": len(nodes_entries),
@@ -1792,11 +1918,19 @@ def build_patrol_alert_markdown(snapshot: Dict[str, Any]) -> Tuple[str, str, str
 
     severity = "critical" if now_cnt > 0 else ("warning" if (prev_cnt > 0 or deltas) else "info")
     title = (
-        f"💾 集群硬盘每周健康巡检：立即更换 {now_cnt} 块 · 预防更换/补热备 {prev_cnt} 项"
+        f"💾 集群硬盘健康巡检：立即更换 {now_cnt} 块 · 预防更换/补热备 {prev_cnt} 项"
         f"（共扫描 {s['nodesScanned']}/{s['nodesTotal']} 台主机 {s['drivesTotal']} 块物理盘）"
     )
+    raw_ts = str(snapshot.get("collectedAt") or "")
+    disp_ts = raw_ts
+    if raw_ts:
+        try:
+            dt_cst = dt.datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(dt.timezone(dt.timedelta(hours=8)))
+            disp_ts = dt_cst.strftime("%Y-%m-%d %H:%M:%S CST")
+        except Exception:
+            disp_ts = raw_ts
     lines = [
-        f"- **巡检时间**：`{snapshot['collectedAt']}`（采集主控：`{snapshot['collectorHost']}`）",
+        f"- **巡检时间**：`{disp_ts}`（采集主控：`{snapshot['collectorHost']}`）",
         f"- **全量盘点**：`{s['drivesTotal']}` 块在位物理盘（HDD `{s['byMedia']['hdd']}` / SSD `{s['byMedia']['ssd']}` / NVMe `{s['byMedia']['nvme']}`）"
         f"，健康在役 `{s['healthyCount']}` 块，重点观察 `{watch_cnt}` 块。",
     ]
@@ -1880,15 +2014,19 @@ def commit_fleet_state(
             # 1. Write & readback-verify output artifact first (SM-R2 + SM-R3)
             atomic_write_json_verified(out_path, snapshot)
 
-            # 2. Dispatch weekly notification if actionable drives or deltas exist
-            notify_status = "skipped"
+            # 2. Dispatch notification ONLY when unacknowledged actionable drives OR new deltas exist
             s = snapshot["summary"]
-            has_issues = (
-                int(s.get("replaceNowCount") or 0) > 0
-                or int(s.get("replacePreventiveCount") or 0) > 0
-                or int(s.get("deltaCount") or 0) > 0
-            )
-            if notify_on_issues and has_issues and digest_url:
+            unacked_cnt = int(s.get("unacknowledgedActionCount") or 0)
+            delta_cnt = int(s.get("deltaCount") or 0)
+            should_notify = unacked_cnt > 0 or delta_cnt > 0
+
+            if not notify_on_issues:
+                notify_status = "disabled"
+            elif not should_notify:
+                notify_status = "suppressed_all_known_acked"
+            elif not digest_url:
+                notify_status = "skipped_no_url"
+            else:
                 title, md, sev = build_patrol_alert_markdown(snapshot)
                 sender = notify_fn or post_patrol_alert
                 try:
@@ -1999,6 +2137,39 @@ def run_self_test() -> int:
     assert m3["media"] == "NVMe"
     v3, _ = evaluate_drive_verdict(m3)
     assert v3 == "healthy"
+
+    # 4. Resident pending + divergent reportedUncorrect (14) vs mediaUnc (5): unified UNC & no duplicate watch trailers
+    v4, r4 = evaluate_drive_verdict({
+        "media": "HDD",
+        "protocol": "SATA",
+        "smartPassed": True,
+        "reallocated": 7,
+        "pendingUncorrectable": 2,
+        "reportedUncorrect": 14,
+        "mediaUnc": 5,
+        "recentUnc7d": False,
+    })
+    assert v4 == "replace_now" and r4 == ["驻留待决/不可纠正坏扇区 2 个 (重映射 7 · 累计介质 UNC 14)"], (v4, r4)
+
+    # 5. Clean in-band SMART + OOB FailurePredicted latch + active rebuild -> watch (not false replace_preventive)
+    v5, r5 = evaluate_drive_verdict(
+        {
+            "media": "HDD",
+            "protocol": "SATA",
+            "smartPassed": True,
+            "inbandSmartVerified": True,
+            "reallocated": 0,
+            "pendingUncorrectable": 0,
+            "reportedUncorrect": 0,
+            "mediaUnc": 0,
+            "recentUnc7d": False,
+        },
+        redfish_health="WARNING",
+        redfish_failure_predicted=True,
+        rebuilding=True,
+        rebuild_pct=42,
+    )
+    assert v5 == "watch" and any("42%" in x for x in r5), (v5, r5)
 
     print("PASS collect-disk-fleet --self-test")
     return 0

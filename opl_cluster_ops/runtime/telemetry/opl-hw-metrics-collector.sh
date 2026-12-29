@@ -491,10 +491,23 @@ if sample is None and sample_mr is None and sample_cciss is None:
         storcli_overrides = {"stor-zfs-01": "/c0/eall/sall"}
     try:
         raw_sk_ov = os.environ.get("OPL_SMART_SKIP_DEVICES_JSON", "").strip()
-        skip_map = json.loads(raw_sk_ov) if raw_sk_ov else {"stor-zfs-01": ["sdba"]}
+        skip_map = json.loads(raw_sk_ov) if raw_sk_ov else {}
     except Exception:
-        skip_map = {"stor-zfs-01": ["sdba"]}
+        skip_map = {}
     host_skip_devs = set(skip_map.get(short_host) or [])
+    if which("zpool"):
+        try:
+            zout, _ = run_cmd(["zpool", "status", "-P"], timeout_sec=5)
+            for zln in zout.splitlines():
+                zm = re.match(r"^\s*(/dev/\S+)\s+(UNAVAIL|FAULTED|OFFLINE|REMOVED)\b", zln)
+                if zm:
+                    zreal = os.path.realpath(zm.group(1)) if os.path.exists(zm.group(1)) else zm.group(1)
+                    zbase = os.path.basename(zreal)
+                    zdisk = re.sub(r"p?\d+$", "", zbase) if zbase.startswith("nvme") else re.sub(r"\d+$", "", zbase)
+                    if zdisk:
+                        host_skip_devs.add(zdisk)
+        except Exception:
+            pass
     storcli_non_jbod_dids = set()
     storcli = which("storcli64") or ("/opt/MegaRAID/storcli/storcli64" if os.path.exists("/opt/MegaRAID/storcli/storcli64") else None)
     if storcli:

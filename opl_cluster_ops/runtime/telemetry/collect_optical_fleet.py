@@ -1513,8 +1513,8 @@ def assemble_optical_snapshot(
         "collectedAt": collected_at,
         "collectorHost": collector_host,
         "cadence": {
-            "interval": "weekly",
-            "scheduleLabel": "每周一 08:35 自动巡检",
+            "interval": "5m",
+            "scheduleLabel": "每 5 分钟自动巡检",
             "notifyMode": "on_unacked_or_delta",
         },
         "summary": {
@@ -1587,7 +1587,7 @@ def build_optical_alert_markdown(snapshot: Dict[str, Any]) -> Tuple[str, str, st
     )
     severity = "critical" if has_unacked_urgent else "warning"
     title = (
-        f"🔦 集群光模块 DOM 与错包每周巡检：新待处置 {unacked_cnt} 项 · 本周劣化波动 {len(deltas)} 项"
+        f"🔦 集群光模块 DOM 与错包巡检：新待处置 {unacked_cnt} 项 · 新增劣化波动 {len(deltas)} 项"
         f"（共核准 {s['linksTotal']} 条高速链路）"
     )
     bm = s.get("byMedia") or {}

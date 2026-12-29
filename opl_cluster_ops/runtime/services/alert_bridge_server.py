@@ -31,6 +31,7 @@ import argparse
 import base64
 import datetime as dt
 import email.message
+import email.utils
 import hashlib
 import hmac
 import html
@@ -296,13 +297,71 @@ def _parse_addr_list(raw: str) -> List[str]:
     out: List[str] = []
     seen = set()
     for part in re.split(r"[,;\s]+", raw or ""):
-        addr = part.strip()
+        addr = part.strip().strip("<>")
         if not addr or not _VALID_EMAIL_RE.match(addr):
             continue
         low = addr.lower()
         if low not in seen:
             seen.add(low)
             out.append(addr)
+    return out
+
+
+def _extract_bare_email(addr: str) -> str:
+    parsed = email.utils.parseaddr(addr or "")[1].strip().strip("<>")
+    cand = parsed if parsed else (addr or "").strip().strip("<>")
+    return cand if _VALID_EMAIL_RE.match(cand) else ""
+
+
+def _sanitize_display_name(name: str) -> str:
+    cleaned = re.sub(r"[\r\n\t<>\"\\,;:()@]+", " ", str(name or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:64]
+
+
+def _format_named_addr(addr: str, display_name: str = "") -> str:
+    bare = _extract_bare_email(addr)
+    if not bare:
+        return str(addr or "").strip()
+    clean_name = _sanitize_display_name(display_name)
+    if clean_name and clean_name.lower() != bare.lower():
+        return f"{clean_name} <{bare}>"
+    return bare
+
+
+def _build_email_name_map(directory: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    for info in directory.values():
+        if not isinstance(info, dict):
+            continue
+        bare = _extract_bare_email(str(info.get("email") or ""))
+        clean_name = _sanitize_display_name(str(info.get("display_name") or ""))
+        if bare and clean_name and bare.lower() not in mapping:
+            mapping[bare.lower()] = clean_name
+    return mapping
+
+
+def _format_addr_list_with_names(
+    addrs: List[str],
+    directory: Dict[str, Dict[str, Any]],
+    primary_name: str = "",
+) -> List[str]:
+    email_name_map = _build_email_name_map(directory)
+    out: List[str] = []
+    for raw in addrs:
+        parsed_name, parsed_addr = email.utils.parseaddr(raw or "")
+        bare = _extract_bare_email(parsed_addr or raw)
+        if not bare:
+            stripped = str(raw or "").strip()
+            if stripped:
+                out.append(stripped)
+            continue
+        dn = _sanitize_display_name(parsed_name)
+        if not dn and len(addrs) == 1 and primary_name:
+            dn = _sanitize_display_name(primary_name)
+        if not dn:
+            dn = email_name_map.get(bare.lower(), "")
+        out.append(_format_named_addr(bare, dn))
     return out
 
 
@@ -477,6 +536,24 @@ def send_email_resend(
         proxy_url=_resolve_resend_proxy(),
     )
     ok = 200 <= st < 300
+    if not ok and st in (400, 422):
+        bare_to = [_extract_bare_email(a) or a for a in to_addrs]
+        bare_cc = [_extract_bare_email(a) or a for a in (cc_addrs or [])]
+        if bare_to != to_addrs or bare_cc != (cc_addrs or []):
+            retry_payload = dict(payload)
+            retry_payload["to"] = bare_to
+            if cc_addrs:
+                retry_payload["cc"] = bare_cc
+            st2, msg2 = http_post(
+                endpoint,
+                json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                timeout=timeout,
+                proxy_url=_resolve_resend_proxy(),
+            )
+            if 200 <= st2 < 300:
+                return True, f"http_{st2}:bare_fallback:{msg2[:100]}"
+            return False, f"http_{st2}:{msg2[:120]}"
     return ok, f"http_{st}:{msg[:120]}"
 
 
@@ -555,11 +632,11 @@ def _build_tencent_ses_payload(
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "FromEmailAddress": from_addr,
-        "Destination": to_addrs[:50],
+        "Destination": [_extract_bare_email(a) or a for a in to_addrs][:50],
         "Subject": subject[:120],
     }
     if cc_addrs:
-        payload["Cc"] = cc_addrs[:20]
+        payload["Cc"] = [_extract_bare_email(a) or a for a in cc_addrs][:20]
     r_to = (reply_to or os.environ.get("USER_NOTIFY_REPLY_TO", "")).strip()
     if r_to:
         payload["ReplyToAddresses"] = r_to
@@ -652,12 +729,20 @@ def send_email_smtp(
         user = os.environ.get("SMTP_USER", "").strip()
         passwd = os.environ.get("SMTP_PASS", "").strip()
         sender = os.environ.get("SMTP_FROM", "").strip() or user or SMTP_FALLBACK_FROM
+        def _fmt_smtp(raw: str) -> str:
+            parsed_name, parsed_addr = email.utils.parseaddr(raw or "")
+            bare = _extract_bare_email(parsed_addr or raw)
+            if not bare:
+                return str(raw or "").strip()
+            clean_name = _sanitize_display_name(parsed_name)
+            return email.utils.formataddr((clean_name, bare)) if clean_name else bare
+
         msg_obj = email.message.EmailMessage()
         msg_obj["Subject"] = subject
         msg_obj["From"] = sender
-        msg_obj["To"] = ", ".join(to_addrs)
+        msg_obj["To"] = ", ".join(_fmt_smtp(a) for a in to_addrs)
         if cc_addrs:
-            msg_obj["Cc"] = ", ".join(cc_addrs)
+            msg_obj["Cc"] = ", ".join(_fmt_smtp(a) for a in cc_addrs)
         r_to = (reply_to or os.environ.get("USER_NOTIFY_REPLY_TO", "")).strip()
         if r_to:
             msg_obj["Reply-To"] = r_to
@@ -960,6 +1045,7 @@ def format_member_notice_email(
     member_info: Dict[str, Any],
     member: str,
     alert: Dict[str, Any],
+    cc_display: Optional[List[str]] = None,
 ) -> Tuple[str, str, str, Dict[str, str]]:
     """按 notify-policy.json 规则表生成面向集群成员的可操作中文邮件 (subject, text_body, html_body, template_vars)。"""
     labels = alert.get("labels") or {}
@@ -1014,12 +1100,17 @@ def format_member_notice_email(
                 _render_notice_template(str(item[1]), fmt_ctx),
             ))
 
-    meta_rows = [
+    email_addr = _extract_bare_email(str(member_info.get("email") or ""))
+    recipient_meta = f"{display_name} ({member}) <{email_addr}>" if email_addr else f"{display_name} ({member})"
+    meta_rows = [("主送对象", recipient_meta)]
+    if cc_display:
+        meta_rows.append(("抄送", ", ".join(cc_display)))
+    meta_rows.extend([
         ("告警类型", alertname),
         ("严重级别", sev_zh),
         ("涉及路径", target_path),
         ("检测摘要", summary),
-    ]
+    ])
     if desc:
         meta_rows.append(("详细信息", desc))
     meta_rows.append(("触发时间", t_start))
@@ -1259,14 +1350,20 @@ def dispatch_member_alerts(payload: Dict[str, Any], now_ts: Optional[int] = None
             details.append({"member": member, "alertname": alertname, "result": "no_email_provider_configured"})
             continue
 
-        subject, text_body, html_body, tpl_vars = format_member_notice_email(info, member, a)
         cc_addrs = _build_cc_for_severity(severity, [email_addr])
+        formatted_to = _format_addr_list_with_names(
+            [email_addr], directory, primary_name=str(info.get("display_name") or "")
+        )
+        formatted_cc = _format_addr_list_with_names(cc_addrs, directory)
+        subject, text_body, html_body, tpl_vars = format_member_notice_email(
+            info, member, a, cc_display=formatted_cc
+        )
         ok, prov, msg = send_email_best(
-            to_addrs=[email_addr],
+            to_addrs=formatted_to,
             subject=subject,
             text_body=text_body,
             html_body=html_body,
-            cc_addrs=cc_addrs,
+            cc_addrs=formatted_cc,
             template_vars=tpl_vars,
         )
         if ok:
@@ -1291,7 +1388,9 @@ def dispatch_member_alerts(payload: Dict[str, Any], now_ts: Optional[int] = None
             details.append({
                 "member": member,
                 "email": email_addr,
+                "to_header": formatted_to,
                 "cc": cc_addrs,
+                "cc_header": formatted_cc,
                 "alertname": alertname,
                 "provider": prov,
                 "result": "sent",
@@ -1503,9 +1602,18 @@ def handle_notify_user(payload: Dict[str, Any], now_ts: Optional[int] = None) ->
     if not to_addrs:
         return 400, {"ok": False, "error": "missing_recipient_email", "username": username}
 
+    explicit_cc = _parse_addr_list(str(payload.get("cc") or "")) if "cc" in payload else None
+    cc_addrs = _build_cc_for_severity(severity, to_addrs, explicit_cc=explicit_cc)
+    formatted_to = _format_addr_list_with_names(
+        to_addrs, directory, primary_name=str(info.get("display_name") or "")
+    )
+    formatted_cc = _format_addr_list_with_names(cc_addrs, directory)
+
     if not subject or not body_text:
         if payload.get("alert") and isinstance(payload["alert"], dict):
-            s_auto, t_auto, h_auto, tpl_vars = format_member_notice_email(info, username or "member", payload["alert"])
+            s_auto, t_auto, h_auto, tpl_vars = format_member_notice_email(
+                info, username or "member", payload["alert"], cc_display=formatted_cc
+            )
             subject = subject or s_auto
             body_text = body_text or t_auto
             body_html = body_html or h_auto
@@ -1517,24 +1625,39 @@ def handle_notify_user(payload: Dict[str, Any], now_ts: Optional[int] = None) ->
         tpl_vars = None
 
     if not body_html:
-        display_name = str(info.get("display_name") or "").strip() or username or to_addrs[0]
+        raw_dn = str(info.get("display_name") or "").strip()
+        display_name = raw_dn or username or to_addrs[0]
+        greeting = (
+            f"{display_name}（账号：{username}），你好："
+            if (username and raw_dn and raw_dn != username)
+            else f"{display_name}，你好："
+        )
+        recipient_meta = (
+            f"{display_name} ({username}) <{to_addrs[0]}>"
+            if (username and len(to_addrs) == 1)
+            else ", ".join(formatted_to)
+        )
+        meta_rows: List[Tuple[str, str]] = [("主送对象", recipient_meta)]
+        if formatted_cc:
+            meta_rows.append(("抄送", ", ".join(formatted_cc)))
+        meta_rows.append(
+            ("发送时间", fmt_bj_time(dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        )
         _, sev_zh = SEVERITY_BADGE.get(severity, ("🔵", "提示"))
         badge_color = "#c53030" if severity == "critical" else ("#c05621" if severity == "warning" else "#0b69a3")
         body_html = _render_html_shell(
             title=subject,
-            greeting=f"{display_name}，你好：",
+            greeting=greeting,
             badge_text=sev_zh,
             badge_color=badge_color,
             intro=body_text,
-            meta_rows=[("发送时间", fmt_bj_time(dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))],
+            meta_rows=meta_rows,
             commands=[],
             portal_url=PORTAL_URL,
             docs_url=DOCS_URL,
             reply_hint="如有疑问请直接回复本邮件联系管理员。",
         )
 
-    explicit_cc = _parse_addr_list(str(payload.get("cc") or "")) if "cc" in payload else None
-    cc_addrs = _build_cc_for_severity(severity, to_addrs, explicit_cc=explicit_cc)
     providers = configured_email_providers()
 
     if alertname and username and not bypass_cooldown and not dry_run:
@@ -1553,18 +1676,20 @@ def handle_notify_user(payload: Dict[str, Any], now_ts: Optional[int] = None) ->
             "dry_run": True,
             "username": username,
             "to": to_addrs,
+            "to_header": formatted_to,
             "cc": cc_addrs,
+            "cc_header": formatted_cc,
             "subject": subject,
             "providers_configured": providers,
             "preview_text": body_text[:600],
         }
 
     ok, prov, detail = send_email_best(
-        to_addrs=to_addrs,
+        to_addrs=formatted_to,
         subject=subject,
         text_body=body_text,
         html_body=body_html,
-        cc_addrs=cc_addrs,
+        cc_addrs=formatted_cc,
         template_vars=tpl_vars,
     )
     if ok and alertname and username:
@@ -1589,7 +1714,9 @@ def handle_notify_user(payload: Dict[str, Any], now_ts: Optional[int] = None) ->
         "type": "notify_user",
         "username": username,
         "to": to_addrs,
+        "to_header": formatted_to,
         "cc": cc_addrs,
+        "cc_header": formatted_cc,
         "subject": subject,
         "severity": severity,
         "ok": ok,
@@ -1600,7 +1727,9 @@ def handle_notify_user(payload: Dict[str, Any], now_ts: Optional[int] = None) ->
         "ok": ok,
         "username": username,
         "to": to_addrs,
+        "to_header": formatted_to,
         "cc": cc_addrs,
+        "cc_header": formatted_cc,
         "provider": prov,
         "detail": detail,
     }
@@ -1922,7 +2051,7 @@ def self_test() -> int:
         sent_calls: List[Dict[str, Any]] = []
 
         def fake_resend(to_addrs, subject, text_body, html_body="", cc_addrs=None, reply_to="", timeout=12.0):
-            sent_calls.append({"prov": "resend", "to": to_addrs, "cc": cc_addrs, "subject": subject})
+            sent_calls.append({"prov": "resend", "to": to_addrs, "cc": cc_addrs, "subject": subject, "html": html_body})
             return True, "http_200:ok"
 
         def fake_resend_fail(*args, **kwargs):
@@ -1980,7 +2109,13 @@ def self_test() -> int:
                     }],
                 }
                 r3 = dispatch_member_alerts(am_crit, now_ts=5000)
-                assert r3["sent"] == 1 and sent_calls[-1]["cc"] == ["admin@example.org"]
+                assert r3["sent"] == 1
+                assert sent_calls[-1]["to"] == ["Alice <alice@example.org>"]
+                assert sent_calls[-1]["cc"] == ["Admin1 <admin@example.org>"]
+                assert r3["details"][0]["email"] == "alice@example.org"
+                assert r3["details"][0]["to_header"] == ["Alice <alice@example.org>"]
+                assert r3["details"][0]["cc"] == ["admin@example.org"]
+                assert r3["details"][0]["cc_header"] == ["Admin1 <admin@example.org>"]
 
                 # 超过 24h 后再次重发
                 r4 = dispatch_member_alerts(am_crit, now_ts=5000 + 86401)
@@ -2005,9 +2140,59 @@ def self_test() -> int:
             # 管理员本人收 critical 时去重不 CC 自己
             assert _build_cc_for_severity("critical", ["admin@example.org"]) == []
 
-            # dry_run /notify-user 预览
-            code_dry, dry_res = handle_notify_user({"username": "alice", "subject": "测试", "body_text": "正文", "dry_run": True}, now_ts=7000)
-            assert code_dry == 200 and dry_res["to"] == ["alice@example.org"]
+            # 显示名格式化、消毒、腾讯 SES 剥离裸邮箱及 Resend 422 自动回退验证
+            assert _format_named_addr("zhangsan@example.org", "张三") == "张三 <zhangsan@example.org>"
+            assert _format_named_addr("alice@example.org", "测试<用户>") == "测试 用户 <alice@example.org>"
+            ses_pl = _build_tencent_ses_payload(
+                "hpc@example.org",
+                ["Alice <alice@example.org>"],
+                "主题",
+                "正文",
+                cc_addrs=["Admin1 <admin@example.org>"],
+            )
+            assert ses_pl["Destination"] == ["alice@example.org"]
+            assert ses_pl["Cc"] == ["admin@example.org"]
+
+            http_attempts: List[Dict[str, Any]] = []
+
+            def fake_http_422_then_200(url, body_bytes, headers=None, timeout=8.0, proxy_url=None):
+                http_attempts.append(json.loads(body_bytes.decode("utf-8")))
+                if len(http_attempts) == 1:
+                    return 422, '{"message":"invalid to"}'
+                return 200, '{"id":"fallback-ok"}'
+
+            with mock.patch.object(sys.modules[__name__], "http_post", side_effect=fake_http_422_then_200):
+                ok_r, msg_r = send_email_resend(
+                    ["Alice <alice@example.org>"], "主题", "正文", cc_addrs=["Admin1 <admin@example.org>"]
+                )
+                assert ok_r and "bare_fallback" in msg_r
+                assert len(http_attempts) == 2
+                assert http_attempts[0]["to"] == ["Alice <alice@example.org>"]
+                assert http_attempts[1]["to"] == ["alice@example.org"]
+                assert http_attempts[1]["cc"] == ["admin@example.org"]
+
+            # dry_run /notify-user 预览与实发 HTML 元信息表校验
+            code_dry, dry_res = handle_notify_user(
+                {"username": "alice", "cc": "admin@example.org", "subject": "测试", "body_text": "正文", "dry_run": True},
+                now_ts=7000,
+            )
+            assert code_dry == 200
+            assert dry_res["to"] == ["alice@example.org"]
+            assert dry_res["to_header"] == ["Alice <alice@example.org>"]
+            assert dry_res["cc"] == ["admin@example.org"]
+            assert dry_res["cc_header"] == ["Admin1 <admin@example.org>"]
+            with mock.patch.object(sys.modules[__name__], "send_email_resend", side_effect=fake_resend):
+                code_live, live_res = handle_notify_user(
+                    {"username": "alice", "cc": "admin@example.org", "subject": "测试", "body_text": "正文"},
+                    now_ts=7001,
+                )
+                assert code_live == 200 and live_res["to_header"] == ["Alice <alice@example.org>"]
+                assert live_res["cc_header"] == ["Admin1 <admin@example.org>"]
+                last_html = sent_calls[-1]["html"]
+                assert "主送对象" in last_html and "抄送" in last_html
+                assert "Alice (alice) &lt;alice@example.org&gt;" in last_html
+                assert "Admin1 &lt;admin@example.org&gt;" in last_html
+                assert "Alice（账号：alice），你好：" in last_html
 
             # _render_html_shell / _render_plain_text_blocks 分段、换行、列表、代码、链接与 XSS 转义
             shell_html = _render_html_shell(

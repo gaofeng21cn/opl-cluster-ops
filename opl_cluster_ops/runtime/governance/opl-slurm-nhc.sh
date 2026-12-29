@@ -228,7 +228,7 @@ run_timed() {
 
 # One parser for the deployed policy, fstab and kernel snapshot. Never source data.
 mount_record() {
-  run_timed "$NHC_TIMEOUT" python3 - "$POLICY" "$NHC_FSTAB" "$NHC_MOUNTINFO" "$1" "${OPL_NHC_ALLOW_TEST_PATHS:-0}" "${NHC_NEVER_RESUME_NODES}" <<'PY'
+  run_timed "$NHC_TIMEOUT" python3 - "$POLICY" "$NHC_FSTAB" "$NHC_MOUNTINFO" "$1" "${OPL_NHC_ALLOW_TEST_PATHS:-0}" "${_NHC_DEF_NEVER_RESUME}" <<'PY'
 import errno, os, re, sys
 from pathlib import Path
 

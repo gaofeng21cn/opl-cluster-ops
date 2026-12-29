@@ -303,7 +303,9 @@ def parse_redfish_power(power_payload: Any) -> PowerStats:
         return (None, None, None)
 
     power_watts: Optional[float] = None
-    for pc in power_payload.get("PowerControl") or []:
+    raw_pcs = power_payload.get("PowerControl")
+    pc_list = raw_pcs if isinstance(raw_pcs, list) else []
+    for pc in pc_list:
         if not isinstance(pc, dict):
             continue
         st_obj = pc.get("Status") if isinstance(pc.get("Status"), dict) else {}
@@ -346,9 +348,20 @@ def parse_redfish_power(power_payload: Any) -> PowerStats:
             psu_present += 1
             if health == "OK" or (not health and state in ("Enabled", "StandbySpare", "")):
                 psu_healthy += 1
+            cap_v = ps.get("PowerCapacityWatts")
+            cap_f = float(cap_v) if isinstance(cap_v, (int, float)) and not isinstance(cap_v, bool) else None
             for w_key in ("PowerInputWatts", "PowerOutputWatts", "LastPowerOutputWatts"):
                 wv = ps.get(w_key)
                 if isinstance(wv, (int, float)) and not isinstance(wv, bool) and 0.0 < float(wv) <= 20000.0:
+                    if (
+                        w_key == "LastPowerOutputWatts"
+                        and ps.get("PowerInputWatts") is None
+                        and ps.get("PowerOutputWatts") is None
+                        and cap_f is not None
+                        and abs(float(wv) - cap_f) < 1e-6
+                    ):
+                        # AMI MegaRAC echoes static rated PowerCapacityWatts into LastPowerOutputWatts when live PSU telemetry is absent
+                        continue
                     psu_sum_watts += float(wv)
                     psu_watts_seen += 1
                     break
@@ -694,6 +707,14 @@ def run_self_test() -> int:
         "PowerControl": [{"Name": "BMC_Memory", "Status": {"State": "Absent"}}],
     }
     assert parse_redfish_power(ami_stub_power) == (None, None, None)
+    ami_static_cap_echo = {
+        "PowerControl": {"PowerConsumedWatts": 400, "PowerCapacityWatts": None},
+        "PowerSupplies": [
+            {"Name": f"Power Supply {i}", "PowerCapacityWatts": 3000, "PowerInputWatts": None, "PowerOutputWatts": None, "LastPowerOutputWatts": 3000, "Status": {"Health": "OK", "State": "Enabled"}}
+            for i in range(1, 5)
+        ],
+    }
+    assert parse_redfish_power(ami_static_cap_echo) == (None, 4, 4)
     psu_fallback_power = {
         "PowerSupplies": [
             {"Name": "PSU1", "PowerOutputWatts": 425, "Status": {"State": "Enabled", "Health": "OK"}},

@@ -50,7 +50,7 @@ def _wait_http_ready(url: str, timeout_sec: float = 8.0) -> None:
 
 class TestV020RuntimeAndPortalCompat(unittest.TestCase):
     def test_version_and_complete_36_module_registry(self) -> None:
-        self.assertEqual(__version__, "0.2.8")
+        self.assertEqual(__version__, "0.2.9")
         self.assertEqual(len(SERVE_REGISTRY), 2)
         self.assertEqual(len(RUN_REGISTRY), 32)
         self.assertEqual(len(LIB_REGISTRY), 2)

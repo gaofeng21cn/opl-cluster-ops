@@ -16,6 +16,7 @@ SECONDS=0
 export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/local/slurm/bin"
 
 _NHC_CFG_BUS="$(dirname "$0")/opl_cluster_config.py"
+[[ -f "${_NHC_CFG_BUS}" ]] || _NHC_CFG_BUS="$(dirname "$0")/../opl_cluster_config.py"
 _NHC_DEF_POOLS="/pool/pool1p /pool/pool2p"
 _NHC_DEF_NEVER_RESUME="gpu-ws-01"
 _NHC_DEF_SCRATCH="/scratch"
@@ -202,10 +203,16 @@ PROBE_DEADLINE=$((NHC_TOTAL_BUDGET-NHC_SLURM_RESERVE))
 (( NHC_TOTAL_BUDGET <= 55 && NHC_SLURM_RESERVE >= 10 && PROBE_DEADLINE >= 8 )) || usage
 (( POOL_BUDGET <= PROBE_DEADLINE-6 )) || POOL_BUDGET=$((PROBE_DEADLINE-6))
 LIMIT=$((START+1000*PROBE_DEADLINE))
-POLICY=${OPL_NHC_POLICY_FILE:-/etc/opl-nhc-pools.conf}
-if [[ -z ${OPL_NHC_POLICY_FILE:-} && ! -e $POLICY ]]; then
+POLICY="${OPL_NHC_POLICY_FILE:-}"
+if [[ -z "${POLICY}" && -n "${OPL_CLUSTER_INSTANCE:-}" && -e "${OPL_CLUSTER_INSTANCE}/configs/storage/opl-nhc-pools.conf" ]]; then
+  POLICY="${OPL_CLUSTER_INSTANCE}/configs/storage/opl-nhc-pools.conf"
+fi
+if [[ -z "${POLICY}" ]]; then
+  POLICY=/etc/opl-nhc-pools.conf
+fi
+if [[ -z "${OPL_NHC_POLICY_FILE:-}" && ! -e "${POLICY}" ]]; then
   POLICY="$(dirname "$0")/../configs/storage/opl-nhc-pools.conf"
-  if [[ ! -e $POLICY ]]; then
+  if [[ ! -e "${POLICY}" ]]; then
     POLICY="$(dirname "$0")/../_selftest_instance/configs/storage/opl-nhc-pools.conf"
   fi
 fi
@@ -221,11 +228,11 @@ run_timed() {
 
 # One parser for the deployed policy, fstab and kernel snapshot. Never source data.
 mount_record() {
-  run_timed "$NHC_TIMEOUT" python3 - "$POLICY" "$NHC_FSTAB" "$NHC_MOUNTINFO" "$1" "${OPL_NHC_ALLOW_TEST_PATHS:-0}" <<'PY'
+  run_timed "$NHC_TIMEOUT" python3 - "$POLICY" "$NHC_FSTAB" "$NHC_MOUNTINFO" "$1" "${OPL_NHC_ALLOW_TEST_PATHS:-0}" "${_NHC_DEF_NEVER_RESUME}" <<'PY'
 import errno, os, re, sys
 from pathlib import Path
 
-policy, table, info, pool, test = sys.argv[1:]
+policy, table, info, pool, test, expected_reserved_csv = sys.argv[1:]
 def decode(value):
     return re.sub(r'\\(040|011|012|134)', lambda m: chr(int(m.group(1), 8)), value).rstrip('/') or '/'
 
@@ -285,7 +292,8 @@ def inspect():
                 or any(not re.fullmatch(r'[\w.-]+',h) for h in hosts.split(','))
                 or any(not t.startswith('/') for t in targets.split(','))):
             return 'mount_unverified'
-    if not reserved or not {'gpu-ws-01'} <= set(reserved):
+    expected_reserved = {n.strip() for n in re.split(r'[,\s]+', expected_reserved_csv) if n.strip()}
+    if not reserved or (expected_reserved and not expected_reserved <= set(reserved)):
         return 'mount_unverified'
     for line in Path(policy).read_text().splitlines():
         if not line or line.startswith('#'):

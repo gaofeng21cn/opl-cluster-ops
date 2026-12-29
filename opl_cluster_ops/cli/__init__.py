@@ -139,14 +139,43 @@ def cmd_init(
     return 0
 
 
-def cmd_validate(instance_dir: Optional[str] = None) -> int:
+def cmd_validate(instance_dir: Optional[str] = None, *, allow_runtime_secrets: bool = False) -> int:
     report = validate_instance_bundle(instance_dir or Path.cwd())
     inst_root = Path(report["instanceRoot"])
+    skip_secrets_dir: Optional[Path] = None
+    if allow_runtime_secrets:
+        report["allowRuntimeSecrets"] = True
+        cfg_secrets_dir = ""
+        try:
+            cfg = load_cluster_config(inst_root, allow_skeleton_fallback=True)
+            cfg_secrets_dir = str((cfg.get("controlPlane") or {}).get("secretsDir") or "").strip()
+        except Exception:
+            cfg_secrets_dir = ""
+        cand_secrets = (inst_root / "secrets").resolve()
+        if cfg_secrets_dir:
+            raw_sec = Path(cfg_secrets_dir)
+            if not raw_sec.is_absolute():
+                cand_secrets = (inst_root / raw_sec).resolve()
+            else:
+                try:
+                    raw_sec.resolve().relative_to(inst_root.resolve())
+                    cand_secrets = raw_sec.resolve()
+                except ValueError:
+                    cand_secrets = (inst_root / "secrets").resolve()
+        skip_secrets_dir = cand_secrets
 
     # Also enforce zero embedded secrets across the instance repository
     if inst_root.is_dir():
         for cur, dirnames, filenames in os.walk(inst_root):
-            dirnames[:] = [d for d in dirnames if d not in {".git", ".rendered", "__pycache__", ".venv"}]
+            cur_resolved = Path(cur).resolve()
+            next_dirs: List[str] = []
+            for d in dirnames:
+                if d in {".git", ".rendered", "__pycache__", ".venv"}:
+                    continue
+                if skip_secrets_dir is not None and (cur_resolved / d).resolve() == skip_secrets_dir:
+                    continue
+                next_dirs.append(d)
+            dirnames[:] = next_dirs
             for fn in filenames:
                 fp = Path(cur) / fn
                 try:

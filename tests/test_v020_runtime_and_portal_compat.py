@@ -50,7 +50,7 @@ def _wait_http_ready(url: str, timeout_sec: float = 8.0) -> None:
 
 class TestV020RuntimeAndPortalCompat(unittest.TestCase):
     def test_version_and_complete_36_module_registry(self) -> None:
-        self.assertEqual(__version__, "0.2.11")
+        self.assertEqual(__version__, "0.2.12")
         self.assertEqual(len(SERVE_REGISTRY), 2)
         self.assertEqual(len(RUN_REGISTRY), 32)
         self.assertEqual(len(LIB_REGISTRY), 2)
@@ -65,7 +65,15 @@ class TestV020RuntimeAndPortalCompat(unittest.TestCase):
         self.assertEqual(cli_main(["run", "--help"]), 0)
         for srv_name in ("alert-bridge", "archive-portal"):
             self.assertEqual(cli_main(["serve", srv_name, "--self-test"]), 0, f"serve {srv_name} --self-test failed")
-        for mod_name in ("collect-compute", "prom-projection", "weekly-digest", "gpu-idle-patrol", "archive-ctl", "smallfile-remediate"):
+        for mod_name in (
+            "collect-compute",
+            "prom-projection",
+            "weekly-digest",
+            "gpu-idle-patrol",
+            "archive-ctl",
+            "smallfile-remediate",
+            "bmc-redfish-metrics",
+        ):
             self.assertEqual(cli_main(["run", mod_name, "--self-test"]), 0, f"run {mod_name} --self-test failed")
 
     def test_live_loopback_serve_archive_portal_and_alert_bridge(self) -> None:

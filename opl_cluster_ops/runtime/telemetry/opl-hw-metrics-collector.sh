@@ -2,7 +2,7 @@
 # OplCluster 零侵入硬件/存储/GPU Textfile Collector
 # 用法：
 #   sudo opl-hw-metrics-collector.sh --mode all
-#   sudo opl-hw-metrics-collector.sh --mode {zfs|smart|dfs|gpu|bond|pro6000|optics|all}
+#   sudo opl-hw-metrics-collector.sh --mode {zfs|smart|dfs|gpu|bond|pro6000|optics|ipmi|all}
 #   ./scripts/opl-hw-metrics-collector.sh --self-test
 
 set -euo pipefail
@@ -12,7 +12,7 @@ MODE="all"
 SELF_TEST=0
 
 usage() {
-  echo "Usage: $0 [--mode zfs|smart|dfs|gpu|bond|pro6000|optics|all] [--textfile-dir DIR] [--self-test]" >&2
+  echo "Usage: $0 [--mode zfs|smart|dfs|gpu|bond|pro6000|optics|ipmi|all] [--textfile-dir DIR] [--self-test]" >&2
   exit 2
 }
 
@@ -640,9 +640,10 @@ PY
     return "${rc}"
   }
   atomic_write_prom "opl_smart" "${body}"
-  # Auto-refresh optical transceiver DOM metrics along with smart timer when running on live hosts
+  # Auto-refresh optical transceiver DOM & local IPMI power/thermal metrics along with smart timer on live hosts
   if [ -z "${OPL_HW_SAMPLE_SMART:-}" ] && [ -z "${OPL_HW_SAMPLE_MEGARAID:-}" ]; then
     collect_optics || true
+    collect_ipmi || true
   fi
 }
 
@@ -1259,6 +1260,104 @@ PY
   atomic_write_prom "opl_pro6000_ai" "${body}"
 }
 
+collect_ipmi() {
+  if [ -z "${OPL_HW_SAMPLE_IPMI:-}" ]; then
+    command -v ipmitool >/dev/null 2>&1 || return 0
+    if [ ! -c /dev/ipmi0 ] && [ ! -c /dev/ipmi/0 ] && [ ! -c /dev/ipmidev/0 ]; then
+      return 0
+    fi
+  fi
+  local body rc
+  body="$(OPL_HW_SAMPLE_IPMI="${OPL_HW_SAMPLE_IPMI:-}" "${PY_BIN}" - <<'PY'
+import os, re, subprocess, time
+
+now = int(time.time())
+sample = os.environ.get("OPL_HW_SAMPLE_IPMI", "")
+if sample:
+    sdr_txt = sample
+else:
+    res = subprocess.run(
+        ["timeout", "5", "ipmitool", "sdr"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout:
+        raise SystemExit(9)
+    sdr_txt = res.stdout
+
+total_watts = None
+psu_watts_sum = 0.0
+psu_watts_cnt = 0
+inlets = []
+psu_inlets = []
+exhausts = []
+
+for raw_ln in sdr_txt.splitlines():
+    parts = [p.strip() for p in raw_ln.split("|")]
+    if len(parts) < 3:
+        continue
+    name, reading, status = parts[0], parts[1], parts[2].lower()
+    if status in ("ns", "na", "disabled") or "no reading" in reading.lower():
+        continue
+    mw = re.search(r"([-+]?\d+(?:\.\d+)?)\s*Watts\b", reading, re.I)
+    if mw:
+        wval = float(mw.group(1))
+        if 0.0 < wval <= 50000.0:
+            if re.search(r"^(?:total[ _-]*power|pwr[ _-]*consumption|sys(?:tem)?[ _-]*power)$", name, re.I):
+                total_watts = wval
+            elif re.search(r"^(?:ps|psu)\d+[ _-]*(?:power|pwr|input|pin)$", name, re.I):
+                psu_watts_sum += wval
+                psu_watts_cnt += 1
+        continue
+    mt = re.search(r"([-+]?\d+(?:\.\d+)?)\s*degrees\s*C\b", reading, re.I)
+    if mt:
+        tval = float(mt.group(1))
+        if "margin" in name.lower() or "dts" in name.lower() or not (2.0 <= tval <= 115.0):
+            continue
+        if re.search(r"(?:ps|psu)\d*[ _-]*inlet", name, re.I):
+            psu_inlets.append(tval)
+        elif re.search(r"(?:^|[ _-])(inlet|ambient|intake|front[ _-]*temp|board[ _-]*inlet)(?:$|[ _-])", name, re.I):
+            inlets.append(tval)
+        elif re.search(r"(?:^|[ _-])(outlet|exhaust|rear[ _-]*temp|board[ _-]*exhaust)(?:$|[ _-])", name, re.I):
+            exhausts.append(tval)
+
+if total_watts is None and psu_watts_cnt > 0 and psu_watts_sum > 0.0:
+    total_watts = psu_watts_sum
+inlet_c = min(inlets) if inlets else (min(psu_inlets) if psu_inlets else None)
+exhaust_c = max(exhausts) if exhausts else None
+
+if total_watts is None and inlet_c is None and exhaust_c is None:
+    raise SystemExit(9)
+
+lines = [
+    "# HELP opl_ipmi_power_watts Chassis total power draw in Watts via local IPMI SDR",
+    "# TYPE opl_ipmi_power_watts gauge",
+    "# HELP opl_ipmi_inlet_temp_celsius Chassis inlet/ambient temperature in Celsius via local IPMI SDR",
+    "# TYPE opl_ipmi_inlet_temp_celsius gauge",
+    "# HELP opl_ipmi_exhaust_temp_celsius Chassis outlet/exhaust temperature in Celsius via local IPMI SDR",
+    "# TYPE opl_ipmi_exhaust_temp_celsius gauge",
+    "# HELP opl_ipmi_collector_timestamp_seconds Unix timestamp when local IPMI metrics were collected",
+    "# TYPE opl_ipmi_collector_timestamp_seconds gauge",
+]
+if total_watts is not None:
+    lines.append("opl_ipmi_power_watts %.1f" % total_watts)
+if inlet_c is not None:
+    lines.append("opl_ipmi_inlet_temp_celsius %.1f" % inlet_c)
+if exhaust_c is not None:
+    lines.append("opl_ipmi_exhaust_temp_celsius %.1f" % exhaust_c)
+lines.append("opl_ipmi_collector_timestamp_seconds %d" % now)
+print("\n".join(lines))
+PY
+)" || {
+    rc=$?
+    [ "${rc}" -eq 9 ] && return 0
+    return "${rc}"
+  }
+  atomic_write_prom "opl_ipmi" "${body}"
+}
+
 self_test() {
   local tmpd
   tmpd="$(mktemp -d)"
@@ -1355,7 +1454,12 @@ self_test() {
   OPL_PRO6000_INFERENCE_ACTIVE=0 collect_pro6000
   [ ! -e "${tmpd}/opl_pro6000_ai.prom" ] || { echo "Expected stale opl_pro6000_ai.prom to be removed in inactive mode" >&2; exit 1; }
 
-  echo "PASS opl-hw-metrics-collector self-test: dfs, parallel smart, zfs, gpu(nvidia/ppu + xid ack), bond, optics DOM, and pro6000 stale cleanup verified."
+  OPL_HW_SAMPLE_IPMI=$'Inlet_Temp       | 23 degrees C      | ok\nOutlet_Temp      | 38 degrees C      | ok\nPS1_Power        | 425 Watts         | ok\nPS2_Power        | 425 Watts         | ok\nTotal_Power      | 850 Watts         | ok' collect_ipmi
+  grep -q '^opl_ipmi_power_watts 850.0$' "${tmpd}/opl_ipmi.prom"
+  grep -q '^opl_ipmi_inlet_temp_celsius 23.0$' "${tmpd}/opl_ipmi.prom"
+  grep -q '^opl_ipmi_exhaust_temp_celsius 38.0$' "${tmpd}/opl_ipmi.prom"
+
+  echo "PASS opl-hw-metrics-collector self-test: dfs, parallel smart, zfs, gpu(nvidia/ppu + xid ack), bond, optics DOM, ipmi power/thermal, and pro6000 stale cleanup verified."
 }
 
 if [ "${SELF_TEST}" -eq 1 ]; then
@@ -1371,6 +1475,7 @@ case "${MODE}" in
   bond) collect_bond ;;
   pro6000) collect_pro6000 ;;
   optics) collect_optics ;;
+  ipmi) collect_ipmi ;;
   all)
     collect_zfs
     collect_smart
@@ -1379,6 +1484,7 @@ case "${MODE}" in
     collect_bond
     collect_pro6000
     collect_optics
+    collect_ipmi
     ;;
   *)
     usage

@@ -311,6 +311,8 @@ def scan_directory(root_dir: Path) -> Tuple[int, List[Dict[str, str]]]:
             if d not in SKIP_DIRS and not d.endswith(".egg-info")
         )
         for fn in sorted(filenames):
+            if fn in SKIP_DIRS:
+                continue
             full = Path(cur) / fn
             if full.suffix.lower() in BINARY_SUFFIXES:
                 continue

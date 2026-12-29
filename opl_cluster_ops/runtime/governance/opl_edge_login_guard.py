@@ -29,6 +29,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -104,6 +105,25 @@ HISTORY_LIMIT = 200
 
 THROTTLE_CPU_QUOTA = str(_GOV_POL.get("throttleCpuQuota") or "100%")
 NORMAL_CPU_QUOTA = str(_GOV_POL.get("normalCpuQuota") or "600%")
+
+# Orphan / shared-storage-pool recursive scan governance thresholds
+ORPHAN_SCAN_KILL_SEC = int(_GOV_POL.get("orphanScanKillSec") or 180)
+ACTIVE_POOL_SCAN_KILL_SEC = int(_GOV_POL.get("activePoolScanKillSec") or 600)
+SCAN_NOTIFY_COOLDOWN_SEC = 1800
+SCAN_FD_READ_LIMIT = 64
+
+SCAN_COMMS: Set[str] = {"find", "du", "tree", "fd", "fdfind", "rg", "ag", "locate", "updatedb"}
+SESSION_HOST_COMMS: Set[str] = {"sshd", "tmux", "tmux: server", "screen", "mosh-server", "code-server"}
+SAFE_FIND_MAXDEPTH = {1, 2, 3}
+ROOT_SCAN_XDEV_FLAGS: Set[str] = {"-xdev", "-mount", "--one-file-system", "-x"}
+PROTECTED_STORAGE_PREFIXES: Tuple[str, ...] = tuple(
+    str(p)
+    for p in (_GOV_POL.get("protectedStoragePrefixes") or ["/pool", "/mnt", "/mnt/usb"])
+)
+PROTECTED_FD_PREFIXES: Tuple[str, ...] = tuple(
+    str(p)
+    for p in (_GOV_POL.get("protectedFdPrefixes") or ["/pool/archive-", "/pool/", "/mnt/"])
+)
 
 PROTECTED_COMMS: Set[str] = {
     "systemd",
@@ -354,7 +374,7 @@ def read_user_slices(cgroup_user_dir: Path = Path(DEFAULT_CGROUP_USER_DIR)) -> D
 def collect_procs() -> List[Dict[str, Any]]:
     my_pid = os.getpid()
     proc = subprocess.run(
-        ["ps", "-eo", "pid=,ppid=,uid=,etimes=,cputime=,pcpu=,rss=,comm=,args="],
+        ["ps", "-eo", "pid=,ppid=,uid=,etimes=,cputime=,pcpu=,rss=,stat=,tty=,comm=,args="],
         capture_output=True,
         text=True,
         timeout=10,
@@ -362,8 +382,8 @@ def collect_procs() -> List[Dict[str, Any]]:
     )
     rows: List[Dict[str, Any]] = []
     for line in proc.stdout.splitlines():
-        parts = line.strip().split(None, 8)
-        if len(parts) < 9:
+        parts = line.strip().split(None, 10)
+        if len(parts) < 11:
             continue
         try:
             pid = int(parts[0])
@@ -377,8 +397,10 @@ def collect_procs() -> List[Dict[str, Any]]:
                 "cputime_sec": parse_cputime_sec(parts[4]),
                 "pcpu": float(parts[5]),
                 "rss_bytes": int(parts[6]) * 1024,
-                "comm": parts[7],
-                "args": parts[8],
+                "stat": parts[7],
+                "tty": parts[8],
+                "comm": parts[9],
+                "args": parts[10],
             })
         except ValueError:
             continue
@@ -438,6 +460,170 @@ def _is_protected_proc(rec: Dict[str, Any], by_pid: Dict[int, Dict[str, Any]]) -
     if _has_ood_ancestor(pid, by_pid):
         return True
     return False
+
+
+def _is_detached_orphan(pid: int, by_pid: Dict[int, Dict[str, Any]]) -> bool:
+    rec = by_pid.get(pid)
+    if not rec:
+        return False
+    tty = str(rec.get("tty") or "?")
+    if tty and tty != "?":
+        return False
+    cur = int(rec.get("ppid") or 0)
+    hop = 0
+    while cur in by_pid and hop < 32:
+        hop += 1
+        anc = by_pid[cur]
+        acom = str(anc.get("comm") or "")
+        aargs = str(anc.get("args") or "")
+        if acom in SESSION_HOST_COMMS or any(m in aargs for m in IDE_SERVER_MARKERS):
+            return False
+        if acom in {"nginx", "passenger"} or any(m in aargs for m in OOD_MARKERS):
+            return False
+        nxt = int(anc.get("ppid") or 0)
+        if nxt <= 1 or nxt == cur:
+            break
+        cur = nxt
+    return True
+
+
+def _read_proc_fd_targets(pid: int, limit: int = SCAN_FD_READ_LIMIT) -> List[str]:
+    targets: List[str] = []
+    cwd_path = Path(f"/proc/{pid}/cwd")
+    try:
+        targets.append(os.readlink(cwd_path))
+    except OSError:
+        pass
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        for idx, entry in enumerate(fd_dir.iterdir()):
+            if idx >= limit:
+                break
+            try:
+                targets.append(os.readlink(entry))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return targets
+
+
+def _split_args_safe(args: str) -> List[str]:
+    try:
+        return shlex.split(args)
+    except ValueError:
+        return args.split()
+
+
+def _path_hits_storage_prefix(raw_path: str, prefixes: Sequence[str]) -> bool:
+    p = (raw_path or "").strip()
+    if not p.startswith("/"):
+        return False
+    if p == "/mnt":
+        return True
+    for pref in prefixes:
+        if p == pref or p.startswith(pref if pref.endswith("-") else (pref.rstrip("/") + "/")):
+            return True
+    return False
+
+
+def _scan_target_risk(
+    rec: Dict[str, Any],
+    fd_targets: Sequence[str],
+    by_pid: Dict[int, Dict[str, Any]],
+) -> Optional[str]:
+    comm = str(rec.get("comm") or "")
+    if comm not in SCAN_COMMS:
+        return None
+    pid = int(rec["pid"])
+    args = str(rec.get("args") or "")
+    if any(m in args for m in IDE_SERVER_MARKERS) or _has_ood_ancestor(pid, by_pid):
+        return None
+
+    tokens = _split_args_safe(args)
+    tok_set = set(tokens[1:])
+    has_xdev = bool(tok_set & ROOT_SCAN_XDEV_FLAGS)
+    small_maxdepth = False
+    for idx, tok in enumerate(tokens[1:], start=1):
+        if tok == "-maxdepth" and idx + 1 < len(tokens):
+            try:
+                if int(tokens[idx + 1]) in SAFE_FIND_MAXDEPTH:
+                    small_maxdepth = True
+            except ValueError:
+                pass
+        elif tok.startswith("-maxdepth="):
+            try:
+                if int(tok.split("=", 1)[1]) in SAFE_FIND_MAXDEPTH:
+                    small_maxdepth = True
+            except ValueError:
+                pass
+
+    if not has_xdev and not (comm == "find" and small_maxdepth):
+        for tok in tokens[1:]:
+            if tok in {"/", "/*"}:
+                return "root_scan_no_xdev"
+
+    for tok in tokens[1:]:
+        if tok.startswith("-"):
+            continue
+        if _path_hits_storage_prefix(tok, PROTECTED_STORAGE_PREFIXES):
+            return "shared_pool_scan"
+
+    for target in fd_targets:
+        if _path_hits_storage_prefix(target, PROTECTED_FD_PREFIXES):
+            return "shared_pool_scan"
+    return None
+
+
+def find_runaway_storage_scans(
+    procs: Sequence[Dict[str, Any]],
+    admin_uids: Set[int],
+    fd_reader: Callable[[int], List[str]] = _read_proc_fd_targets,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Return (actionable_hits, observed_risk_scan_count)."""
+    by_pid, children = _build_index(procs)
+    hits: List[Dict[str, Any]] = []
+    observed = 0
+    for rec in procs:
+        uid = int(rec.get("uid") or 0)
+        if uid < 2000 or uid in admin_uids:
+            continue
+        comm = str(rec.get("comm") or "")
+        if comm not in SCAN_COMMS:
+            continue
+        pid = int(rec["pid"])
+        fd_targets = fd_reader(pid)
+        risk = _scan_target_risk(rec, fd_targets, by_pid)
+        if not risk:
+            continue
+        observed += 1
+        etimes = int(rec.get("etimes") or 0)
+        is_orphan = _is_detached_orphan(pid, by_pid)
+        kind: Optional[str] = None
+        if is_orphan and etimes >= ORPHAN_SCAN_KILL_SEC:
+            kind = "orphan_scan"
+        elif etimes >= ACTIVE_POOL_SCAN_KILL_SEC:
+            kind = "active_pool_scan"
+        if not kind:
+            continue
+
+        kill_pids: Set[int] = {pid}
+        for d in _descendants(pid, children):
+            drec = by_pid.get(d)
+            if drec and int(drec.get("uid") or 0) == uid and not _is_protected_proc(drec, by_pid):
+                kill_pids.add(d)
+        hits.append({
+            "pid": pid,
+            "uid": uid,
+            "username": resolve_username(uid),
+            "comm": comm,
+            "args": str(rec.get("args") or ""),
+            "etimes": etimes,
+            "kind": kind,
+            "risk": risk,
+            "kill_pids": sorted(kill_pids),
+        })
+    return hits, observed
 
 
 def _is_container_compute_proc(rec: Dict[str, Any]) -> bool:
@@ -702,13 +888,14 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
 
 def load_state(state_path: Path) -> Dict[str, Any]:
     if not state_path.is_file():
-        return {"schema_version": 1, "kills_total": 0, "users": {}, "history": []}
+        return {"schema_version": 1, "kills_total": 0, "orphan_scan_kills_total": 0, "users": {}, "history": []}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("state not dict")
         data.setdefault("schema_version", 1)
         data.setdefault("kills_total", 0)
+        data.setdefault("orphan_scan_kills_total", 0)
         data.setdefault("users", {})
         data.setdefault("history", [])
         return data
@@ -716,6 +903,7 @@ def load_state(state_path: Path) -> Dict[str, Any]:
         return {
             "schema_version": 1,
             "kills_total": 0,
+            "orphan_scan_kills_total": 0,
             "users": {},
             "history": [],
         }
@@ -739,6 +927,8 @@ def render_prom_metrics(
     stuck_sshd_priv: int,
     kills_total: int,
     user_metrics: Sequence[Dict[str, Any]],
+    orphan_scan_kills_total: int = 0,
+    active_pool_scans: int = 0,
 ) -> str:
     lines = [
         "# HELP opl_edge_login_guard_timestamp_seconds Unix timestamp of last opl-edge-login-guard run.",
@@ -753,6 +943,12 @@ def render_prom_metrics(
         "# HELP opl_edge_login_guard_kills_total Cumulative runaway edge compute process terminations.",
         "# TYPE opl_edge_login_guard_kills_total counter",
         f"opl_edge_login_guard_kills_total {kills_total}",
+        "# HELP opl_edge_login_guard_orphan_scan_kills_total Cumulative runaway orphan/storage-pool scan process terminations.",
+        "# TYPE opl_edge_login_guard_orphan_scan_kills_total counter",
+        f"opl_edge_login_guard_orphan_scan_kills_total {orphan_scan_kills_total}",
+        "# HELP opl_edge_login_guard_active_pool_scans Current risky root/shared-pool scan processes observed.",
+        "# TYPE opl_edge_login_guard_active_pool_scans gauge",
+        f"opl_edge_login_guard_active_pool_scans {active_pool_scans}",
         "# HELP opl_edge_user_slice_anon_bytes Anonymous memory bytes (excludes SFTP file cache) in user-<uid>.slice.",
         "# TYPE opl_edge_user_slice_anon_bytes gauge",
         "# HELP opl_edge_user_slice_memory_psi_full_avg60 Memory PSI full avg60 percent in user-<uid>.slice.",
@@ -796,6 +992,51 @@ def run_once(
     users_state: Dict[str, Any] = state.setdefault("users", {})
     history: List[Dict[str, Any]] = state.setdefault("history", [])
     kills_total = int(state.get("kills_total") or 0)
+    orphan_scan_kills_total = int(state.get("orphan_scan_kills_total") or 0)
+
+    # Check orphan / runaway shared-pool recursive scans independently of cgroup slice list
+    scan_hits, active_pool_scans = find_runaway_storage_scans(procs, admin_uids)
+    actions_taken: List[Dict[str, Any]] = []
+    for hit in scan_hits:
+        rec_info = {
+            "ts": ts,
+            "uid": hit["uid"],
+            "username": hit["username"],
+            "action": hit["kind"],
+            "reasons": [hit["risk"], f"etimes={hit['etimes']}s", f"pid={hit['pid']}"],
+            "kill_pids": hit["kill_pids"],
+            "cmd": hit["args"][:240],
+            "dry_run": dry_run,
+        }
+        actions_taken.append(rec_info)
+        if not dry_run:
+            killed = terminate_pids(hit["kill_pids"], grace_sec=3.0)
+            orphan_scan_kills_total += max(killed, 0)
+            ust = users_state.setdefault(str(hit["uid"]), {"username": hit["username"], "state": "normal"})
+            last_sn = ust.get("last_scan_notify_ts")
+            if last_sn is None or (ts - int(last_sn)) >= SCAN_NOTIFY_COOLDOWN_SEC:
+                notify_fn({
+                    "username": hit["username"],
+                    "alertname": "EdgeLoginOrphanScanTerminated",
+                    "severity": "warning",
+                    "bypass_cooldown": False,
+                    "subject": f"[{BRAND_SHORT} 登录节点护栏] 已自动终止全盘/共享存储池递归扫描进程",
+                    "body_text": (
+                        f"登录节点 {EDGE_HOST} 检测到你的账号（{hit['username']}）运行了高风险的"
+                        f"{'断线孤儿' if hit['kind'] == 'orphan_scan' else '长耗时'}扫描进程"
+                        f"（PID {hit['pid']}，已运行 {hit['etimes'] // 60} 分钟，规则 {hit['risk']}）：\n"
+                        f"  {hit['args'][:240]}\n\n"
+                        "此类未限制挂载边界的 `find /` 或 `du` 会跨入百 TB 级 NFS 归档池，严重拖垮磁盘阵列重建与全组读写。\n"
+                        "系统已自动终止该扫描进程（不影响你的 SSH/tmux 会话、SFTP 传输、Slurm 作业及数据）。\n\n"
+                        "推荐替代方式：\n"
+                        "1. 查容量水位：df -h（分布式文件系统目录字节数请查询其配额/元数据属性）\n"
+                        "2. 查冷归档：使用归档检索工具或限定具体子目录并加 -maxdepth 2\n"
+                        "3. 全盘找本地文件：务必加 -xdev（如 find / -xdev -maxdepth 4 ...）"
+                    ),
+                })
+                ust["last_scan_notify_ts"] = ts
+            rec_info["killed"] = killed
+            history.append(rec_info)
 
     # 汇总活跃 slice 与历史仍处于 throttled 的用户
     candidate_uids: Set[int] = set(slices.keys())
@@ -803,7 +1044,6 @@ def run_once(
         if k.isdigit() and str(udata.get("state") or "") == "throttled":
             candidate_uids.add(int(k))
 
-    actions_taken: List[Dict[str, Any]] = []
     user_metrics: List[Dict[str, Any]] = []
     throttled_count = 0
 
@@ -922,8 +1162,17 @@ def run_once(
                 if users_state[k].get("breach_since_ts") is None and users_state[k].get("last_kill_ts") is None:
                     users_state.pop(k, None)
         state["kills_total"] = kills_total
+        state["orphan_scan_kills_total"] = orphan_scan_kills_total
         save_state(state_path, state)
-        prom_text = render_prom_metrics(ts, throttled_count, stuck_sshd, kills_total, user_metrics)
+        prom_text = render_prom_metrics(
+            ts,
+            throttled_count,
+            stuck_sshd,
+            kills_total,
+            user_metrics,
+            orphan_scan_kills_total=orphan_scan_kills_total,
+            active_pool_scans=active_pool_scans,
+        )
         atomic_write_text(prom_out, prom_text, mode=0o644)
 
     return {
@@ -932,6 +1181,8 @@ def run_once(
         "stuck_sshd_priv_total": stuck_sshd,
         "throttled_users": throttled_count,
         "kills_total": kills_total,
+        "orphan_scan_kills_total": orphan_scan_kills_total,
+        "active_pool_scans": active_pool_scans,
         "active_slices": len(slices),
         "actions": actions_taken,
         "users": user_metrics,
@@ -1012,11 +1263,38 @@ def run_self_test() -> int:
         prom_txt = render_prom_metrics(
             2180, 1, 1, 2,
             [{"username": "member15", "anon_bytes": 4 * GIB, "psi_full_avg60": 55.0, "throttled": True}],
+            orphan_scan_kills_total=3,
+            active_pool_scans=1,
         )
         assert 'opl_edge_user_slice_anon_bytes{user="member15"} 4294967296' in prom_txt
         assert "opl_edge_login_guard_stuck_sshd_priv_total 1" in prom_txt
+        assert "opl_edge_login_guard_orphan_scan_kills_total 3" in prom_txt
+        assert "opl_edge_login_guard_active_pool_scans 1" in prom_txt
 
-    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore & prom format verified.")
+        # 7) Orphan / shared-pool recursive scan governance adversarial tests
+        scan_procs = [
+            {"pid": 500, "ppid": 1, "uid": 2009, "etimes": 26000, "cputime_sec": 740, "pcpu": 2.0, "rss_bytes": 10 * MIB, "stat": "Ss", "tty": "?", "comm": "bash", "args": 'bash -c find / -name "app.sif" -o -name "*.sif" 2>/dev/null | head -20'},
+            {"pid": 501, "ppid": 500, "uid": 2009, "etimes": 26000, "cputime_sec": 740, "pcpu": 2.0, "rss_bytes": 10 * MIB, "stat": "D", "tty": "?", "comm": "find", "args": "find / -name app.sif -o -name *.sif"},
+            {"pid": 502, "ppid": 1, "uid": 2016, "etimes": 200, "cputime_sec": 5, "pcpu": 0.5, "rss_bytes": 4 * MIB, "stat": "D", "tty": "?", "comm": "find", "args": "find . -name '*.bam'"},
+            {"pid": 503, "ppid": 1, "uid": 2016, "etimes": 900, "cputime_sec": 20, "pcpu": 1.0, "rss_bytes": 4 * MIB, "stat": "S", "tty": "?", "comm": "find", "args": "find / -xdev -name '*.sif'"},
+            {"pid": 504, "ppid": 1, "uid": 2016, "etimes": 900, "cputime_sec": 20, "pcpu": 1.0, "rss_bytes": 4 * MIB, "stat": "S", "tty": "?", "comm": "du", "args": "du -sh /home/member15/proj"},
+            {"pid": 505, "ppid": 1, "uid": 2016, "etimes": 9000, "cputime_sec": 1, "pcpu": 0.0, "rss_bytes": 5 * MIB, "stat": "Ss", "tty": "?", "comm": "tmux: server", "args": "tmux: server"},
+            {"pid": 506, "ppid": 505, "uid": 2016, "etimes": 300, "cputime_sec": 5, "pcpu": 0.5, "rss_bytes": 5 * MIB, "stat": "D", "tty": "?", "comm": "find", "args": "find /pool/archive-01 -name '*.fastq.gz'"},
+            {"pid": 507, "ppid": 505, "uid": 2016, "etimes": 700, "cputime_sec": 10, "pcpu": 0.5, "rss_bytes": 5 * MIB, "stat": "D", "tty": "?", "comm": "du", "args": "du -sh /pool/archive-02"},
+            {"pid": 508, "ppid": 1, "uid": 2016, "etimes": 9000, "cputime_sec": 500, "pcpu": 10.0, "rss_bytes": 30 * MIB, "stat": "S", "tty": "?", "comm": "rsync", "args": "rsync -a /pool/archive-01/a /tmp/b"},
+            {"pid": 509, "ppid": 1, "uid": 2002, "etimes": 9000, "cputime_sec": 50, "pcpu": 1.0, "rss_bytes": 10 * MIB, "stat": "D", "tty": "?", "comm": "find", "args": "find /pool/archive-01 -maxdepth 2"},
+        ]
+        fd_map = {502: ["/pool/archive-01/data"]}
+        hits, obs = find_runaway_storage_scans(scan_procs, {2002, 2010}, fd_reader=lambda p: fd_map.get(p, []))
+        assert obs == 4, (obs, hits)
+        hit_pids = {h["pid"]: (h["kind"], h["risk"], h["kill_pids"]) for h in hits}
+        assert hit_pids == {
+            501: ("orphan_scan", "root_scan_no_xdev", [501]),
+            502: ("orphan_scan", "shared_pool_scan", [502]),
+            507: ("active_pool_scan", "shared_pool_scan", [507]),
+        }, hit_pids
+
+    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore, orphan/pool scan guard & prom format verified.")
     return 0
 
 

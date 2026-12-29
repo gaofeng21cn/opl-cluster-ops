@@ -50,7 +50,7 @@ def _wait_http_ready(url: str, timeout_sec: float = 8.0) -> None:
 
 class TestV020RuntimeAndPortalCompat(unittest.TestCase):
     def test_version_and_complete_36_module_registry(self) -> None:
-        self.assertEqual(__version__, "0.2.9")
+        self.assertEqual(__version__, "0.2.10")
         self.assertEqual(len(SERVE_REGISTRY), 2)
         self.assertEqual(len(RUN_REGISTRY), 32)
         self.assertEqual(len(LIB_REGISTRY), 2)
@@ -301,6 +301,141 @@ class TestV020RuntimeAndPortalCompat(unittest.TestCase):
                             os.environ.pop("OPL_PORTAL_COMPUTE_STATUS_FILE", None)
                         else:
                             os.environ["OPL_PORTAL_COMPUTE_STATUS_FILE"] = prev_cs_env
+
+
+    def test_slurm_gres_idx_slot_attribution_and_low_vram_owner_state(self) -> None:
+        from opl_cluster_ops.runtime import opl_compute_contract_v2 as contract_v2
+        from opl_cluster_ops.runtime import opl_prom_projection as prom_proj
+
+        self.assertEqual(contract_v2.parse_gres_gpu_indices("gpu:rtx3090:1(IDX:2)"), [2])
+        self.assertEqual(contract_v2.parse_gres_gpu_indices("gpu:rtx3090:3(IDX:0,4-5)"), [0, 4, 5])
+        self.assertEqual(contract_v2.parse_gres_gpu_indices("gpu:0(IDX:N/A)"), [])
+
+        scontrol_sample = "\n\n".join(
+            [
+                "\n".join(
+                    [
+                        "JobId=9001 JobName=prep_and_train",
+                        "   UserId=alice(2001) GroupId=alice(2001)",
+                        "   JobState=RUNNING Reason=None",
+                        "   Nodes=gpu-node-01 CPU_IDs=0-7 Mem=32768 GRES=gpu:rtx3090:1(IDX:2)",
+                    ]
+                ),
+                "\n".join(
+                    [
+                        "JobId=9002 JobName=light_infer",
+                        "   UserId=bob(2002) GroupId=bob(2002)",
+                        "   JobState=RUNNING Reason=None",
+                        "   Nodes=gpu-node-01 CPU_IDs=8-15 Mem=32768 GRES=gpu:rtx3090:1(IDX:3)",
+                    ]
+                ),
+                "\n".join(
+                    [
+                        "JobId=9003 JobName=queued_job",
+                        "   UserId=carol(2003) GroupId=carol(2003)",
+                        "   JobState=PENDING Reason=Resources",
+                        "   Nodes=(null)",
+                    ]
+                ),
+            ]
+        )
+        slots = contract_v2.parse_scontrol_job_gpu_slots(scontrol_sample)
+        self.assertEqual(sorted(slots["gpu-node-01"].keys()), [2, 3])
+        self.assertEqual(slots["gpu-node-01"][2][0]["userId"], "alice")
+        self.assertEqual(slots["gpu-node-01"][3][0]["userId"], "bob")
+
+        self.assertEqual(
+            contract_v2.classify_gpu_slot_state(
+                node_ok=True,
+                is_resident_service_slot=False,
+                util_pct=0.0,
+                mem_used_mib=2050.0,
+                mem_total_mib=24576.0,
+                util_10m_avg_pct=75.0,
+                has_active_owner_pid=True,
+                is_slurm_reserved_slot=True,
+            ),
+            "active",
+        )
+        self.assertEqual(
+            contract_v2.classify_gpu_slot_state(
+                node_ok=True,
+                is_resident_service_slot=False,
+                util_pct=0.0,
+                mem_used_mib=1.0,
+                mem_total_mib=24576.0,
+                util_10m_avg_pct=0.0,
+                has_active_owner_pid=False,
+                is_slurm_reserved_slot=True,
+            ),
+            "reserved",
+        )
+
+        class _DummyCleaner:
+            shared_accounts = {"root"}
+
+            def normalize_username(self, u: str) -> str:
+                return str(u or "").strip().lower()
+
+            def get_display_name(self, u: str) -> str:
+                return {"alice": "Alice Example", "bob": "Bob Sample"}.get(u, u)
+
+            def is_ignored(self, u: str) -> bool:
+                return u in {"root", ""}
+
+            def is_retired_excluded(self, u: str) -> bool:
+                return False
+
+        vectors = {
+            "up": [{"metric": {"node": "gpu-node-01"}, "value": [1700000000, "1"]}],
+            "cores": [{"metric": {"node": "gpu-node-01"}, "value": [1700000000, "64"]}],
+            "mem_total": [{"metric": {"node": "gpu-node-01"}, "value": [1700000000, str(256 * 1024**3)]}],
+            "mem_avail": [{"metric": {"node": "gpu-node-01"}, "value": [1700000000, str(192 * 1024**3)]}],
+            "gpu_util": [
+                {"metric": {"node": "gpu-node-01", "gpu": str(i)}, "value": [1700000000, "0.0"]}
+                for i in range(4)
+            ],
+            "gpu_util_10m": [
+                {"metric": {"node": "gpu-node-01", "gpu": "0"}, "value": [1700000000, "0.0"]},
+                {"metric": {"node": "gpu-node-01", "gpu": "1"}, "value": [1700000000, "0.0"]},
+                {"metric": {"node": "gpu-node-01", "gpu": "2"}, "value": [1700000000, "0.0"]},
+                {"metric": {"node": "gpu-node-01", "gpu": "3"}, "value": [1700000000, "0.80"]},
+            ],
+            "gpu_mem_used": [
+                {"metric": {"node": "gpu-node-01", "gpu": "0"}, "value": [1700000000, str(1 * 1024**2)]},
+                {"metric": {"node": "gpu-node-01", "gpu": "1"}, "value": [1700000000, str(1 * 1024**2)]},
+                {"metric": {"node": "gpu-node-01", "gpu": "2"}, "value": [1700000000, str(1 * 1024**2)]},
+                {"metric": {"node": "gpu-node-01", "gpu": "3"}, "value": [1700000000, str(2060 * 1024**2)]},
+            ],
+            "gpu_mem_total": [
+                {"metric": {"node": "gpu-node-01", "gpu": str(i)}, "value": [1700000000, str(24576 * 1024**2)]}
+                for i in range(4)
+            ],
+            "gpu_proc_mem": [
+                {
+                    "metric": {"node": "gpu-node-01", "gpu": "3", "kind": "slurm", "jobid": "9002", "uid": "2002"},
+                    "value": [1700000000, str(2050 * 1024**2)],
+                }
+            ],
+        }
+        slurm_data = {
+            "nodes": {"gpu-node-01": {"allocGpus": 2, "totalGpus": 4, "allocCores": 16, "totalCores": 64, "state": "mixed", "partitions": ["gpu"]}},
+            "jobOwners": {"9001": "alice", "9002": "bob"},
+            "gpuSlotOwners": slots,
+        }
+        node_res, _, _ = prom_proj.build_nodes_from_prometheus(
+            targets=[{"id": "gpu-node-01", "ip": "192.0.2.11", "nodeMode": "interactive", "slurmManaged": True}],
+            vectors=vectors,
+            cleaner=_DummyCleaner(),
+            uid_map={"2001": "alice", "2002": "bob"},
+            slurm_data=slurm_data,
+            allow_nss_lookup=False,
+        )
+        gpus = node_res[0]["parsed"]["pveHost"]["gpus"]
+        self.assertEqual([g["state"] for g in gpus], ["free", "free", "reserved", "active"])
+        self.assertEqual(gpus[2]["ownerDetails"][0]["userId"], "alice")
+        self.assertEqual(gpus[2]["ownerDetails"][0]["jobId"], "9001")
+        self.assertEqual(gpus[3]["ownerDetails"][0]["userId"], "bob")
 
 
 if __name__ == "__main__":

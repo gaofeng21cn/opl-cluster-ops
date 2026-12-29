@@ -443,6 +443,7 @@ def reconstruct_slurm_from_prom(vectors: Dict[str, List[Dict[str, Any]]], base_j
         "partitions": partitions,
         "defaultPartitions": default_partitions,
         "jobOwners": dict(base_job_owners or {}),
+        "gpuSlotOwners": {},
         "summary": {
             "nodeCount": len(nodes),
             "totalCores": sum(v["totalCores"] for v in kpi_nodes),
@@ -637,6 +638,7 @@ def build_nodes_from_prometheus(
 
     slurm_nodes_map = slurm_data.get("nodes") or {}
     slurm_job_owners = slurm_data.get("jobOwners") or {}
+    slurm_gpu_slots_map = slurm_data.get("gpuSlotOwners") or {}
 
     ignored_mount_prefixes = (
         posixpath.join(os.sep, "boot"),
@@ -781,6 +783,7 @@ def build_nodes_from_prometheus(
         node_svc_slot_bindings: List[Dict[str, Any]] = []
         def_vendor, def_model = DEFAULT_GPU_MODEL_BY_NODE.get(nid, ("nvidia", "GPU"))
         slurm_alloc_g_on_node = int((slurm_node_info or {}).get("allocGpus") or 0)
+        node_slurm_gpu_slots: Dict[int, List[Dict[str, str]]] = slurm_gpu_slots_map.get(nid) or {}
         occupied_non_svc_count = 0
         node_active_svcs = infer_svc_by_node.get(nid, [])
 
@@ -922,6 +925,42 @@ def build_nodes_from_prometheus(
                     }
                 )
 
+            has_active_pid_owner = bool(owner_details) and (not is_res_svc_slot)
+            slot_slurm_jobs = (node_slurm_gpu_slots.get(gidx) or []) if not is_inference_service else []
+            is_slurm_slot = bool(slot_slurm_jobs) and (not is_res_svc_slot)
+            if is_slurm_slot:
+                if not owner_details:
+                    for sj in slot_slurm_jobs:
+                        norm_su = cleaner.normalize_username(sj.get("userId") or "")
+                        if not norm_su or cleaner.is_ignored(norm_su) or norm_su in cleaner.shared_accounts:
+                            continue
+                        od_slurm: Dict[str, Any] = {
+                            "userId": norm_su,
+                            "displayName": cleaner.get_display_name(norm_su) or norm_su,
+                            "vramMib": round(float(vram_used_mib), 1),
+                            "source": "slurm",
+                        }
+                        if sj.get("jobId"):
+                            od_slurm["jobId"] = str(sj["jobId"])
+                        owner_details.append(od_slurm)
+                        if not cleaner.is_retired_excluded(norm_su):
+                            per_gpu_owners_valid.setdefault(gidx, []).append(norm_su)
+                        ua = user_ai.setdefault(norm_su, {"cards": set(), "vramMib": 0.0, "procs": 0, "topCmd": ""})
+                        ua["cards"].add(gidx)
+                        if not ua["topCmd"] and sj.get("jobId"):
+                            ua["topCmd"] = f"slurm:{sj['jobId']}"[:32]
+                else:
+                    sj_by_u = {
+                        cleaner.normalize_username(sj.get("userId") or ""): sj.get("jobId")
+                        for sj in slot_slurm_jobs
+                        if sj.get("userId") and sj.get("jobId")
+                    }
+                    for od_existing in owner_details:
+                        uid_ex = str(od_existing.get("userId") or "")
+                        if not od_existing.get("jobId") and uid_ex in sj_by_u:
+                            od_existing["jobId"] = str(sj_by_u[uid_ex])
+                            od_existing["source"] = "slurm"
+
             st_prelim = contract_v2.classify_gpu_slot_state(
                 node_ok=True,
                 is_resident_service_slot=is_res_svc_slot,
@@ -931,10 +970,10 @@ def build_nodes_from_prometheus(
                 util_10m_avg_pct=util_10m_pct if util_10m_pct is not None else util_pct,
                 mem_used_10m_min_mib=vram_min10_mib,
                 window_10m_ready=win10_ready,
-                has_active_owner_pid=bool(owner_details),
-                is_slurm_reserved_slot=False,
+                has_active_owner_pid=has_active_pid_owner,
+                is_slurm_reserved_slot=is_slurm_slot,
             )
-            if st_prelim in ("active", "hold"):
+            if st_prelim in ("active", "hold", "reserved"):
                 occupied_non_svc_count += 1
 
             gpu_obj: Dict[str, Any] = {
@@ -959,7 +998,7 @@ def build_nodes_from_prometheus(
         extra_reserved = max(0, slurm_alloc_g_on_node - occupied_non_svc_count) if not is_inference_service else 0
         if extra_reserved > 0:
             for g in gpus:
-                if g["state"] == "free" and extra_reserved > 0:
+                if g["state"] == "free" and g["index"] not in node_slurm_gpu_slots and extra_reserved > 0:
                     g["state"] = "reserved"
                     extra_reserved -= 1
 

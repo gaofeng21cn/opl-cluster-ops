@@ -521,7 +521,7 @@ def _expand_slurm_nodelist(expr):
     return out
 
 
-def parse_slurm_status(sinfo_text, squeue_text):
+def parse_slurm_status(sinfo_text, squeue_text, scontrol_jobs_text=""):
     """Parses `sinfo -N -h -o '%N|%P|%T|%C|%G|%m'` (compatible with 4-col) and `squeue`."""
     nodes = {}
     partitions = {}
@@ -652,6 +652,7 @@ def parse_slurm_status(sinfo_text, squeue_text):
         "partitions": partitions,
         "defaultPartitions": default_partitions,
         "jobOwners": job_owners,
+        "gpuSlotOwners": contract_v2.parse_scontrol_job_gpu_slots(scontrol_jobs_text),
         "summary": {
             "nodeCount": len(nodes),
             "totalCores": total_cores,
@@ -673,6 +674,7 @@ def collect_cluster_slurm_and_control(in_cluster_lan):
         "partitions": {},
         "defaultPartitions": [],
         "jobOwners": {},
+        "gpuSlotOwners": {},
         "summary": {
             "nodeCount": 0,
             "totalCores": 0,
@@ -692,8 +694,9 @@ def collect_cluster_slurm_and_control(in_cluster_lan):
     try:
         rc1, out1, _ = run_text_cmd(["sinfo", "-a", "-N", "-h", "-o", "%N|%P|%T|%C|%G|%m"], timeout=3.0)
         rc2, out2, _ = run_text_cmd(["squeue", "-h", "-o", "%A|%P|%j|%u|%T|%C|%q|%N|%i|%b|%r"], timeout=3.0)
+        rc3, out3, _ = run_text_cmd(["scontrol", "show", "job", "-d"], timeout=3.0)
         if rc1 == 0 and out1.strip():
-            slurm_data = parse_slurm_status(out1, out2 if rc2 == 0 else "")
+            slurm_data = parse_slurm_status(out1, out2 if rc2 == 0 else "", out3 if rc3 == 0 else "")
     except Exception:
         pass
 
@@ -1577,6 +1580,7 @@ def parse_compute_node_output(
     global_known_members,
     slurm_node_info=None,
     slurm_job_owners=None,
+    slurm_gpu_slots=None,
 ):
     sec = split_sections(raw_text)
     meta = {}
@@ -2027,6 +2031,7 @@ def parse_compute_node_output(
                         ua["topCmd"] = (container_tag or comm)[:32]
 
         slurm_alloc_g_on_node = int((slurm_node_info or {}).get("allocGpus") or 0)
+        node_slurm_gpu_slots = slurm_gpu_slots or {}
         occupied_non_svc_count = 0
         node_svc_slot_bindings = []
         for g in gpus:
@@ -2104,6 +2109,47 @@ def parse_compute_node_output(
                     if om.get("jobId"):
                         od_item["jobId"] = str(om["jobId"])
                     owner_details.append(od_item)
+            has_active_pid_owner = any(
+                not (
+                    (" (" in str(od.get("userId", "")))
+                    or (str(od.get("userId", "")) in cleaner.shared_accounts)
+                    or cleaner.is_ignored(str(od.get("userId", "")))
+                )
+                for od in owner_details
+            ) and (not is_res_svc_slot)
+            slot_slurm_jobs = (node_slurm_gpu_slots.get(gi) or []) if not is_inference_service else []
+            is_slurm_slot = bool(slot_slurm_jobs) and (not is_res_svc_slot)
+            if is_slurm_slot:
+                if not owner_details:
+                    for sj in slot_slurm_jobs:
+                        norm_su = cleaner.normalize_username(sj.get("userId") or "")
+                        if not norm_su or cleaner.is_ignored(norm_su) or norm_su in cleaner.shared_accounts:
+                            continue
+                        od_slurm = {
+                            "userId": norm_su,
+                            "displayName": cleaner.get_display_name(norm_su) or norm_su,
+                            "vramMib": round(float(g.get("memUsedMib") or 0.0), 1),
+                            "source": "slurm",
+                        }
+                        if sj.get("jobId"):
+                            od_slurm["jobId"] = str(sj["jobId"])
+                        owner_details.append(od_slurm)
+                        ua = user_ai.setdefault(norm_su, {"cards": set(), "vramMib": 0.0, "procs": 0, "topCmd": ""})
+                        ua["cards"].add(gi)
+                        if not ua["topCmd"] and sj.get("jobId"):
+                            ua["topCmd"] = ("slurm:%s" % sj["jobId"])[:32]
+                else:
+                    sj_by_u = {
+                        cleaner.normalize_username(sj.get("userId") or ""): sj.get("jobId")
+                        for sj in slot_slurm_jobs
+                        if sj.get("userId") and sj.get("jobId")
+                    }
+                    for od_existing in owner_details:
+                        uid_ex = str(od_existing.get("userId") or "")
+                        if not od_existing.get("jobId") and uid_ex in sj_by_u:
+                            od_existing["jobId"] = str(sj_by_u[uid_ex])
+                            od_existing["source"] = "slurm"
+
             g["ownerDetails"] = owner_details
             st_prelim = contract_v2.classify_gpu_slot_state(
                 node_ok=True,
@@ -2111,18 +2157,18 @@ def parse_compute_node_output(
                 util_pct=g.get("utilPct"),
                 mem_used_mib=g.get("memUsedMib"),
                 mem_total_mib=g.get("memTotalMib"),
-                has_active_owner_pid=bool(owner_details),
-                is_slurm_reserved_slot=False,
+                has_active_owner_pid=has_active_pid_owner,
+                is_slurm_reserved_slot=is_slurm_slot,
             )
             g["state"] = st_prelim
-            if st_prelim in ("active", "hold"):
+            if st_prelim in ("active", "hold", "reserved"):
                 occupied_non_svc_count += 1
 
-        # Mark remaining free slots as 'reserved' if Slurm GRES allocated more GPUs than currently occupied by PIDs
+        # Mark remaining free slots as 'reserved' only for unmapped Slurm allocations
         extra_reserved = max(0, slurm_alloc_g_on_node - occupied_non_svc_count) if not is_inference_service else 0
         if extra_reserved > 0:
             for g in gpus:
-                if g["state"] == "free" and extra_reserved > 0:
+                if g["state"] == "free" and g["index"] not in node_slurm_gpu_slots and extra_reserved > 0:
                     g["state"] = "reserved"
                     extra_reserved -= 1
 
@@ -3534,6 +3580,7 @@ def run_live_collection(cfg, cleaner, args):
                     known_members,
                     slurm_node_info=slurm_nodes_map.get(nid),
                     slurm_job_owners=slurm_data.get("jobOwners"),
+                    slurm_gpu_slots=(slurm_data.get("gpuSlotOwners") or {}).get(nid),
                 )
                 node_results.append({"target": rnr["target"], "ok": True, "parsed": parsed})
 

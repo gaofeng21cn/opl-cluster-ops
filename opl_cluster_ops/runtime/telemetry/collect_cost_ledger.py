@@ -47,6 +47,22 @@ DEFAULT_COMPUTE_SNAPSHOT_FILE = str(
     _TELEM_PATHS.get("fallbackComputeSnapshot") or _TELEM_PATHS.get("computeSnapshot") or "/run/opl-compute-status.json"
 )
 FALLBACK_COMPUTE_SNAPSHOT_FILE = str(_TELEM_PATHS.get("computeSnapshot") or DEFAULT_COMPUTE_SNAPSHOT_FILE)
+_GOV_POLICY_DOC = opl_cluster_config.load_policy("governance", _CLUSTER_CFG) or {}
+_BG_POL = _GOV_POLICY_DOC.get("budgetGuard") or {}
+DEFAULT_BUDGET_STATUS_FILE = str(
+    _BG_POL.get("statusJsonOut") or _TELEM_PATHS.get("budgetStatusSnapshot") or "/run/opl-budget-status.json"
+)
+FALLBACK_BUDGET_STATUS_FILE = str(
+    _BG_POL.get("fallbackStatusJsonOut")
+    or _TELEM_PATHS.get("fallbackBudgetStatusSnapshot")
+    or "/data/iso-repo/budget-status.json"
+)
+DEFAULT_QOS_BOOST_STATE_FILE = str(
+    os.path.join(
+        str(((_GOV_POLICY_DOC.get("qosBoost") or {}).get("stateDir")) or "/var/lib/opl-qos-boost"),
+        "state.json",
+    )
+)
 DEFAULT_OUTBOUND_PROXY_URL = str(_EDGE_CFG.get("outboundProxyUrl") or "").strip()
 
 
@@ -114,6 +130,154 @@ def _extract_gpu_observations_from_snapshot(
     return hold_obs, obs_obs, nodes
 
 
+def _parse_boost_tres_summary(raw_tres: Any) -> str:
+    txt = str(raw_tres or "").strip()
+    if not txt:
+        return ""
+    parts: List[str] = []
+    for tok in txt.split(","):
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if k.startswith("gres/gpu") and v:
+            parts.append(f"{v}卡")
+    if parts:
+        return " ".join(parts)
+    for tok in txt.split(","):
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if k == "cpu" and v:
+            parts.append(f"{v}核")
+        elif k == "mem" and v:
+            parts.append(v)
+    return " ".join(parts) or txt
+
+
+def _load_active_qos_boosts(state_path: str) -> Dict[str, Dict[str, Any]]:
+    doc = _read_json_if_exists(state_path)
+    if not isinstance(doc, dict):
+        return {}
+    raw_items = (
+        doc.get("records")
+        if isinstance(doc.get("records"), dict)
+        else (
+            doc.get("grants")
+            if isinstance(doc.get("grants"), dict)
+            else (doc.get("boosts") if isinstance(doc.get("boosts"), dict) else {})
+        )
+    )
+    if not isinstance(raw_items, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for _k, item in raw_items.items():
+        if not isinstance(item, dict):
+            continue
+        st = str(item.get("state") or item.get("status") or "").strip().lower()
+        if st not in ("active", "draining"):
+            continue
+        uname = str(item.get("user") or item.get("username") or "").strip()
+        if not uname:
+            continue
+        bp = item.get("boost_params") if isinstance(item.get("boost_params"), dict) else {}
+        boost_spec = item.get("boost") if isinstance(item.get("boost"), dict) else {}
+        max_tres = str(
+            bp.get("MaxTRESPerUser")
+            or bp.get("max_tres_per_user")
+            or item.get("applied_grp_tres")
+            or boost_spec.get("max_tres_per_user")
+            or boost_spec.get("MaxTRESPerUser")
+            or item.get("max_tres_per_user")
+            or item.get("maxTres")
+            or ""
+        ).strip()
+        summary = _parse_boost_tres_summary(max_tres) or str(item.get("boost_qos") or item.get("qos") or "临时提权")
+        cand = {
+            "qos": str(item.get("boost_qos") or item.get("qos") or ""),
+            "summary": summary,
+            "maxTres": max_tres,
+            "expiresAt": str(item.get("expires_at") or item.get("expiresAt") or ""),
+            "reason": str(item.get("reason") or ""),
+            "state": st,
+        }
+        prev = out.get(uname)
+        if prev is None or (cand["expiresAt"] and cand["expiresAt"] > prev.get("expiresAt", "")):
+            out[uname] = cand
+    return out
+
+
+def _compute_days_left(date_str: str, now_dt: dt.datetime) -> Optional[int]:
+    s = str(date_str or "").strip()[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return None
+    try:
+        y, m, d = [int(x) for x in s.split("-")]
+        cst = dt.timezone(dt.timedelta(hours=8))
+        today_cst = now_dt.astimezone(cst).date()
+        return (dt.date(y, m, d) - today_cst).days
+    except Exception:
+        return None
+
+
+def _build_governance_obj(
+    *,
+    acct_meta: Dict[str, Any],
+    budget_obj: Optional[Dict[str, Any]],
+    boost_obj: Optional[Dict[str, Any]],
+    now_utc: dt.datetime,
+) -> Dict[str, Any]:
+    hard_exp = str(acct_meta.get("expiresAt") or "").strip()[:10]
+    review_d = str(acct_meta.get("reviewDate") or "").strip()[:10]
+    bud_end = str((budget_obj or {}).get("endDate") or "").strip()[:10] if isinstance(budget_obj, dict) else ""
+
+    if hard_exp:
+        expiry_mode = "hard_expiry"
+        expires_at: Optional[str] = hard_exp
+        days_left = _compute_days_left(hard_exp, now_utc)
+        expiry_label = f"至 {hard_exp}"
+    elif review_d:
+        expiry_mode = "review"
+        expires_at = review_d
+        days_left = _compute_days_left(review_d, now_utc)
+        expiry_label = f"复核 {review_d}"
+    elif bud_end:
+        expiry_mode = "review"
+        expires_at = bud_end
+        days_left = _compute_days_left(bud_end, now_utc)
+        expiry_label = f"复核 {bud_end}"
+    else:
+        expiry_mode = "long_term"
+        expires_at = None
+        days_left = None
+        expiry_label = "长期"
+
+    if isinstance(budget_obj, dict) and float(budget_obj.get("budgetYuan") or 0.0) > 0.0:
+        b_mode = str(budget_obj.get("action") or "warn_only")
+        b_spent = float(budget_obj.get("spentYuan") or 0.0)
+        b_lim = float(budget_obj.get("budgetYuan") or 0.0)
+        budget_label = f"¥{b_spent:,.0f} / ¥{b_lim:,.0f}"
+        bud_out: Optional[Dict[str, Any]] = dict(budget_obj)
+    else:
+        b_mode = "unlimited"
+        budget_label = "预算不限"
+        bud_out = None
+
+    return {
+        "expiryMode": expiry_mode,
+        "expiresAt": expires_at,
+        "daysLeft": days_left,
+        "expiryLabel": expiry_label,
+        "budgetMode": b_mode,
+        "budgetLabel": budget_label,
+        "budget": bud_out,
+        "qosBoost": boost_obj,
+    }
+
+
 def build_cost_ledger_payload(
     *,
     cfg: Dict[str, Any],
@@ -126,6 +290,10 @@ def build_cost_ledger_payload(
     rates_cfg: Dict[str, Any],
     identity_map: Dict[str, str],
     gateway_env_file: str,
+    account_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+    budget_status_override: Optional[Dict[str, Any]] = None,
+    qos_boost_state_file: str = DEFAULT_QOS_BOOST_STATE_FILE,
+    qos_boosts_override: Optional[Dict[str, Dict[str, Any]]] = None,
     now_dt: Optional[dt.datetime] = None,
     sacct_text: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -341,6 +509,19 @@ def build_cost_ledger_payload(
         billed_users.update(((windows_map.get(wk) or {}).get("byUser") or {}).keys())
 
     all_candidate_users = sorted(set(user_collapsed_storage.keys()) | set(live_users_by_id.keys()) | billed_users)
+    budget_by_user: Dict[str, Any] = {}
+    budget_doc = (
+        budget_status_override
+        if isinstance(budget_status_override, dict)
+        else (_read_json_if_exists(DEFAULT_BUDGET_STATUS_FILE) or _read_json_if_exists(FALLBACK_BUDGET_STATUS_FILE))
+    )
+    if isinstance(budget_doc, dict):
+        b_gen_ep = float(budget_doc.get("generatedEpoch") or 0.0)
+        b_max_age = float(budget_doc.get("staleMaxAgeSec") or 3600.0)
+        if b_gen_ep > 0.0 and abs(now_epoch - b_gen_ep) <= b_max_age * 2.0 and isinstance(budget_doc.get("byUser"), dict):
+            budget_by_user = budget_doc["byUser"]
+    acct_meta_map = account_meta if isinstance(account_meta, dict) else {}
+    boost_by_user = qos_boosts_override if isinstance(qos_boosts_override, dict) else _load_active_qos_boosts(qos_boost_state_file)
     user_resources: List[Dict[str, Any]] = []
     for uname in all_candidate_users:
         if not uname or cleaner.is_ignored(uname) or cleaner.is_retired_excluded(uname) or cleaner.is_ops_viewer_only(uname) or uname in cleaner.shared_accounts:
@@ -414,6 +595,15 @@ def build_cost_ledger_payload(
             entry["storageQuotaPct"] = best_pct
         if live_u.get("topCommand"):
             entry["topCommand"] = live_u["topCommand"]
+        u_budget = budget_by_user.get(uname) if isinstance(budget_by_user.get(uname), dict) else None
+        if u_budget is not None:
+            entry["budget"] = u_budget
+        entry["governance"] = _build_governance_obj(
+            acct_meta=acct_meta_map.get(uname) or {},
+            budget_obj=u_budget,
+            boost_obj=boost_by_user.get(uname),
+            now_utc=now_utc,
+        )
         user_resources.append(entry)
 
     user_resources.sort(
@@ -500,7 +690,51 @@ def run_self_test(cmod: Any, cfg: Dict[str, Any], cleaner: Any) -> Dict[str, Any
             }
         ]
     }
+    import tempfile as _tempfile
     rates = opl_cloud_cost.load_rates(cmod.DEFAULT_RATES_PATH)
+    now_ref = dt.datetime(2026, 12, 22, 0, 5, 0, tzinfo=dt.timezone.utc)
+    fake_budget = {
+        "generatedEpoch": now_ref.timestamp(),
+        "staleMaxAgeSec": 3600,
+        "byUser": {
+            "bob": {
+                "policyId": "demo-bob",
+                "label": "demo-bob",
+                "cycle": "monthly",
+                "periodLabel": "2026-12 月度",
+                "budgetYuan": 5000.0,
+                "spentYuan": 1200.0,
+                "remainingYuan": 3800.0,
+                "usedPct": 24.0,
+                "includeToken": False,
+                "action": "warn_only",
+                "state": "ok",
+                "blocked": False,
+                "endDate": "2027-06-30",
+            }
+        },
+    }
+    with _tempfile.TemporaryDirectory(prefix="opl_cost_boost_test_") as td:
+        bp_file = os.path.join(td, "state.json")
+        with open(bp_file, "w", encoding="utf-8") as bf:
+            json.dump(
+                {
+                    "schema": 1,
+                    "records": {
+                        "demo:bob:": {
+                            "user": "bob",
+                            "state": "active",
+                            "boost_qos": "boost_bob",
+                            "boost_params": {"MaxTRESPerUser": "cpu=384,gres/gpu=6,mem=1T"},
+                            "expires_at": "2027-01-20T12:00:00Z",
+                            "reason": "demo boost",
+                        }
+                    },
+                },
+                bf,
+            )
+        parsed_boosts = _load_active_qos_boosts(bp_file)
+    assert parsed_boosts["bob"]["summary"] == "6卡", parsed_boosts
     out = build_cost_ledger_payload(
         cfg=cfg,
         cleaner=cleaner,
@@ -512,13 +746,19 @@ def run_self_test(cmod: Any, cfg: Dict[str, Any], cleaner: Any) -> Dict[str, Any
         rates_cfg=rates,
         identity_map={},
         gateway_env_file="",
-        now_dt=dt.datetime(2026, 12, 22, 0, 5, 0, tzinfo=dt.timezone.utc),
+        account_meta={"bob": {"reviewDate": "2027-06-30"}},
+        budget_status_override=fake_budget,
+        qos_boosts_override=parsed_boosts,
+        now_dt=now_ref,
         sacct_text="",
     )
     assert out["schemaVersion"] == 2
     assert out["domains"]["ledger"]["status"] == "ok"
     assert "windows" in out["cloudCost"]
     bob_u = next(u for u in out["userResources"] if u["account"] == "bob")
+    assert bob_u["governance"]["expiryLabel"] == "复核 2027-06-30"
+    assert bob_u["governance"]["budgetMode"] == "warn_only" and bob_u["budget"]["budgetYuan"] == 5000.0
+    assert bob_u["governance"]["qosBoost"]["summary"] == "6卡"
     assert all(u["account"] != "ops_viewer_demo" for u in out["userResources"]), "ops_viewer_demo must be excluded from cost ledger"
     assert "ops_viewer_demo" not in (((out["cloudCost"].get("windows") or {}).get("month") or {}).get("byUser") or {})
     assert abs(bob_u["storageUsedGib"] - 1280.0) < 0.01, bob_u
@@ -538,12 +778,14 @@ def main() -> int:
     parser.add_argument("--no-metering-db", action="store_true")
     parser.add_argument("--storage-facts-file", default=DEFAULT_STORAGE_FACTS_FILE)
     parser.add_argument("--compute-snapshot-file", default=DEFAULT_COMPUTE_SNAPSHOT_FILE)
+    parser.add_argument("--qos-boost-state", default=DEFAULT_QOS_BOOST_STATE_FILE)
     parser.add_argument("--out", default="")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     cfg = contract_v2.load_inventory_config(args.config)
     user_tiers = {}
+    account_meta: Dict[str, Dict[str, Any]] = {}
     if args.accounts_config and os.path.isfile(args.accounts_config):
         try:
             with open(args.accounts_config, "r", encoding="utf-8") as af:
@@ -552,6 +794,12 @@ def main() -> int:
                     t = str(acc.get("tier") or "").strip()
                     if u and t:
                         user_tiers[u] = t
+                    if u:
+                        account_meta[u] = {
+                            "tier": t,
+                            "expiresAt": str(acc.get("expiresAt") or "").strip(),
+                            "reviewDate": str(acc.get("reviewDate") or "").strip(),
+                        }
         except Exception:
             pass
     cleaner = cmod.AccountCleaner(cfg, user_tiers=user_tiers)
@@ -580,6 +828,8 @@ def main() -> int:
             rates_cfg=rates,
             identity_map=id_map or {},
             gateway_env_file=args.gateway_metering_env,
+            account_meta=account_meta,
+            qos_boost_state_file=args.qos_boost_state,
         )
 
     rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"

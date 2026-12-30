@@ -196,10 +196,15 @@ def _load_active_qos_boosts(state_path: str) -> Dict[str, Dict[str, Any]]:
             or ""
         ).strip()
         summary = _parse_boost_tres_summary(max_tres) or str(item.get("boost_qos") or item.get("qos") or "临时提权")
+        gpu_grant_label = str(item.get("gpu_grant_label") or "").strip()
+        if gpu_grant_label:
+            summary = f"{summary}·{gpu_grant_label}"
         cand = {
             "qos": str(item.get("boost_qos") or item.get("qos") or ""),
             "summary": summary,
             "maxTres": max_tres,
+            "gpuGrantMode": str(item.get("gpu_grant_mode") or "").strip(),
+            "gpuGrantLabel": gpu_grant_label,
             "expiresAt": str(item.get("expires_at") or item.get("expiresAt") or ""),
             "reason": str(item.get("reason") or ""),
             "state": st,
@@ -221,6 +226,27 @@ def _compute_days_left(date_str: str, now_dt: dt.datetime) -> Optional[int]:
         return (dt.date(y, m, d) - today_cst).days
     except Exception:
         return None
+
+
+def _derive_gpu_capability(groups: Sequence[str], boost_obj: Optional[Dict[str, Any]]) -> str:
+    gset = {str(g).strip() for g in (groups or ()) if str(g).strip()}
+    has_cuda = bool(gset & {"pool_ai_a100", "pool_ai_3090", "pool_ai_pro6000"})
+    has_ppu = "pool_ai_ppu" in gset
+    if has_cuda and has_ppu:
+        base = "CUDA+PPU"
+    elif has_cuda:
+        base = "CUDA"
+    elif has_ppu:
+        base = "PPU"
+    else:
+        base = "仅CPU"
+    b_lbl = str((boost_obj or {}).get("gpuGrantLabel") or "").strip()
+    if b_lbl:
+        if base == "仅CPU":
+            return f"{b_lbl} (临时)"
+        if b_lbl not in base:
+            return f"{base}+{b_lbl} (临时)"
+    return base
 
 
 def _build_governance_obj(
@@ -271,6 +297,7 @@ def _build_governance_obj(
         "expiresAt": expires_at,
         "daysLeft": days_left,
         "expiryLabel": expiry_label,
+        "gpuCapability": _derive_gpu_capability(acct_meta.get("groups") or (), boost_obj),
         "budgetMode": b_mode,
         "budgetLabel": budget_label,
         "budget": bud_out,
@@ -746,7 +773,7 @@ def run_self_test(cmod: Any, cfg: Dict[str, Any], cleaner: Any) -> Dict[str, Any
         rates_cfg=rates,
         identity_map={},
         gateway_env_file="",
-        account_meta={"bob": {"reviewDate": "2027-06-30"}},
+        account_meta={"bob": {"reviewDate": "2027-06-30", "groups": ["pool_ai_3090"]}},
         budget_status_override=fake_budget,
         qos_boosts_override=parsed_boosts,
         now_dt=now_ref,
@@ -757,6 +784,7 @@ def run_self_test(cmod: Any, cfg: Dict[str, Any], cleaner: Any) -> Dict[str, Any
     assert "windows" in out["cloudCost"]
     bob_u = next(u for u in out["userResources"] if u["account"] == "bob")
     assert bob_u["governance"]["expiryLabel"] == "复核 2027-06-30"
+    assert bob_u["governance"]["gpuCapability"] == "CUDA", bob_u["governance"]
     assert bob_u["governance"]["budgetMode"] == "warn_only" and bob_u["budget"]["budgetYuan"] == 5000.0
     assert bob_u["governance"]["qosBoost"]["summary"] == "6卡"
     assert all(u["account"] != "ops_viewer_demo" for u in out["userResources"]), "ops_viewer_demo must be excluded from cost ledger"
@@ -799,6 +827,7 @@ def main() -> int:
                             "tier": t,
                             "expiresAt": str(acc.get("expiresAt") or "").strip(),
                             "reviewDate": str(acc.get("reviewDate") or "").strip(),
+                            "groups": list(acc.get("groups") or []),
                         }
         except Exception:
             pass

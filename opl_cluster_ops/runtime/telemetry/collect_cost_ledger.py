@@ -25,8 +25,9 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import urllib.parse
 
@@ -158,6 +159,34 @@ def _parse_boost_tres_summary(raw_tres: Any) -> str:
     return " ".join(parts) or txt
 
 
+def _parse_tres_counts(tres_str: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"gpus": None, "cpus": None, "mem": ""}
+    txt = str(tres_str or "").strip()
+    if not txt:
+        return out
+    for tok in txt.split(","):
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if not v:
+            continue
+        if k.startswith("gres/gpu"):
+            try:
+                out["gpus"] = int(v)
+            except Exception:
+                pass
+        elif k == "cpu":
+            try:
+                out["cpus"] = int(v)
+            except Exception:
+                pass
+        elif k == "mem":
+            out["mem"] = v
+    return out
+
+
 def _load_active_qos_boosts(state_path: str) -> Dict[str, Dict[str, Any]]:
     doc = _read_json_if_exists(state_path)
     if not isinstance(doc, dict):
@@ -173,7 +202,7 @@ def _load_active_qos_boosts(state_path: str) -> Dict[str, Dict[str, Any]]:
     )
     if not isinstance(raw_items, dict):
         return {}
-    out: Dict[str, Dict[str, Any]] = {}
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
     for _k, item in raw_items.items():
         if not isinstance(item, dict):
             continue
@@ -195,6 +224,8 @@ def _load_active_qos_boosts(state_path: str) -> Dict[str, Dict[str, Any]]:
             or item.get("maxTres")
             or ""
         ).strip()
+        base_qos_spec = ((item.get("baseline") or {}).get("base_qos_spec") or {}) if isinstance(item.get("baseline"), dict) else {}
+        base_max_tres = str(base_qos_spec.get("max_tres_pu") or "").strip()
         summary = _parse_boost_tres_summary(max_tres) or str(item.get("boost_qos") or item.get("qos") or "临时提权")
         gpu_grant_label = str(item.get("gpu_grant_label") or "").strip()
         if gpu_grant_label:
@@ -203,16 +234,140 @@ def _load_active_qos_boosts(state_path: str) -> Dict[str, Dict[str, Any]]:
             "qos": str(item.get("boost_qos") or item.get("qos") or ""),
             "summary": summary,
             "maxTres": max_tres,
+            "baseMaxTres": base_max_tres,
+            "partition": str(item.get("partition") or "").strip(),
             "gpuGrantMode": str(item.get("gpu_grant_mode") or "").strip(),
             "gpuGrantLabel": gpu_grant_label,
+            "allowedGpuLabel": str(item.get("allowed_gpu_label") or "").strip(),
+            "deniedPartitions": [str(p).strip() for p in (item.get("denied_partitions") or []) if str(p).strip()],
+            "allowedPartitions": [str(p).strip() for p in (item.get("allowed_partitions") or []) if str(p).strip()],
             "expiresAt": str(item.get("expires_at") or item.get("expiresAt") or ""),
             "reason": str(item.get("reason") or ""),
             "state": st,
         }
-        prev = out.get(uname)
-        if prev is None or (cand["expiresAt"] and cand["expiresAt"] > prev.get("expiresAt", "")):
-            out[uname] = cand
+        grouped.setdefault(uname, []).append(cand)
+    out: Dict[str, Dict[str, Any]] = {}
+    for uname, cands in grouped.items():
+        cands.sort(key=lambda c: (c["partition"] == "", c["expiresAt"]), reverse=True)
+        primary = dict(cands[0])
+        cap_cands = [c for c in cands if c["gpuGrantMode"] or c["deniedPartitions"] or c["allowedPartitions"]]
+        if cap_cands:
+            denied_sets = [set(c["deniedPartitions"]) for c in cap_cands]
+            primary["deniedPartitions"] = sorted(set.intersection(*denied_sets)) if denied_sets else []
+            allowed_sets = [set(c["allowedPartitions"]) for c in cap_cands]
+            primary["allowedPartitions"] = sorted(set.union(*allowed_sets)) if (allowed_sets and all(allowed_sets)) else []
+        out[uname] = primary
     return out
+
+
+_CUDA_SUBPARTS = ("gpu-3090", "gpu-a100", "gpu-pro6000")
+_DEFAULT_TIER_QOS: Dict[str, Tuple[str, bool, Optional[int], Optional[int]]] = {
+    "admin": ("admin", True, None, None),
+    "internal": ("internal", False, 8, 768),
+    "collab_trusted": ("collab_trusted", False, 4, 384),
+    "collab_ext": ("collab_ext", False, 1, 32),
+}
+
+
+def _collect_live_access_facts() -> Optional[Dict[str, Any]]:
+    """Collect live Slurm partition AllowGroups, FreeIPA group members, and QoS caps (Fail-Open)."""
+    def _run(cmd: List[str]) -> Optional[str]:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            return res.stdout if res.returncode == 0 else None
+        except Exception:
+            return None
+
+    part_txt = _run(["scontrol", "show", "partition", "-o"])
+    qos_txt = _run(["sacctmgr", "-n", "-P", "show", "qos", "format=Name,Priority,MaxTRESPU,MaxJobsPU,MaxWall"])
+    if not part_txt or not qos_txt:
+        return None
+
+    partitions: Dict[str, Optional[set]] = {}
+    all_groups: set = set()
+    for ln in part_txt.splitlines():
+        pname = ""
+        allow_raw = "ALL"
+        for tok in ln.split():
+            if tok.startswith("PartitionName="):
+                pname = tok.split("=", 1)[1].strip()
+            elif tok.startswith("AllowGroups="):
+                allow_raw = tok.split("=", 1)[1].strip()
+        if not pname:
+            continue
+        if not allow_raw or allow_raw.upper() == "ALL":
+            partitions[pname] = None
+        else:
+            gs = {g.strip() for g in allow_raw.split(",") if g.strip()}
+            partitions[pname] = gs
+            all_groups.update(gs)
+    if not partitions:
+        return None
+
+    group_members: Dict[str, set] = {}
+    if all_groups:
+        grp_txt = _run(["getent", "group", *sorted(all_groups)])
+        if grp_txt:
+            for ln in grp_txt.splitlines():
+                parts = ln.split(":")
+                if len(parts) >= 4 and parts[0].strip():
+                    group_members[parts[0].strip()] = {m.strip() for m in parts[3].split(",") if m.strip()}
+
+    default_accounts: Dict[str, str] = {}
+    user_txt = _run(["sacctmgr", "-n", "-P", "show", "user", "format=User,DefaultAccount"])
+    if user_txt:
+        for ln in user_txt.splitlines():
+            parts = ln.split("|")
+            if len(parts) >= 2 and parts[0].strip():
+                default_accounts[parts[0].strip()] = parts[1].strip()
+
+    base_assoc: Dict[str, Dict[str, str]] = {}
+    part_assocs: Dict[str, Dict[str, Dict[str, str]]] = {}
+    assoc_txt = _run(["sacctmgr", "-n", "-P", "show", "assoc", "format=Account,User,Partition,DefaultQOS,GrpTRES"])
+    if assoc_txt:
+        raw_base_by_user: Dict[str, List[Dict[str, str]]] = {}
+        for ln in assoc_txt.splitlines():
+            parts = ln.split("|")
+            if len(parts) < 5:
+                continue
+            acct, usr, part, dqos, gt = [p.strip() for p in parts[:5]]
+            if not usr:
+                continue
+            row = {"account": acct, "default_qos": dqos, "grp_tres": gt}
+            if part:
+                part_assocs.setdefault(usr, {})[part] = row
+            else:
+                raw_base_by_user.setdefault(usr, []).append(row)
+        for usr, rows in raw_base_by_user.items():
+            def_acct = default_accounts.get(usr, "")
+            chosen = next((r for r in rows if def_acct and r["account"] == def_acct), rows[0])
+            base_assoc[usr] = chosen
+
+    qos_specs: Dict[str, Dict[str, Any]] = {}
+    for ln in qos_txt.splitlines():
+        parts = ln.split("|")
+        if len(parts) < 5 or not parts[0].strip():
+            continue
+        qname, qprio, qmt, qmj, qmw = [p.strip() for p in parts[:5]]
+        tc = _parse_tres_counts(qmt)
+        qos_specs[qname] = {
+            "name": qname,
+            "priority": qprio,
+            "max_tres_pu": qmt,
+            "max_gpus": tc["gpus"],
+            "max_cpus": tc["cpus"],
+            "max_mem": tc["mem"],
+            "is_unlimited": (qname == "admin" and not qmt),
+        }
+
+    return {
+        "partitions": partitions,
+        "group_members": group_members,
+        "default_accounts": default_accounts,
+        "base_assoc": base_assoc,
+        "part_assocs": part_assocs,
+        "qos_specs": qos_specs,
+    }
 
 
 def _compute_days_left(date_str: str, now_dt: dt.datetime) -> Optional[int]:
@@ -228,33 +383,224 @@ def _compute_days_left(date_str: str, now_dt: dt.datetime) -> Optional[int]:
         return None
 
 
-def _derive_gpu_capability(groups: Sequence[str], boost_obj: Optional[Dict[str, Any]]) -> str:
-    gset = {str(g).strip() for g in (groups or ()) if str(g).strip()}
-    has_cuda = bool(gset & {"pool_ai_a100", "pool_ai_3090", "pool_ai_pro6000"})
-    has_ppu = "pool_ai_ppu" in gset
-    if has_cuda and has_ppu:
-        base = "CUDA+PPU"
-    elif has_cuda:
-        base = "CUDA"
-    elif has_ppu:
-        base = "PPU"
+def _derive_compute_access(
+    uname: str,
+    tier: str,
+    acct_meta: Dict[str, Any],
+    boost_obj: Optional[Dict[str, Any]],
+    live_access_facts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Derive unified '<hardware scope> · <concurrency cap>' access profile."""
+    groups_list = [str(g).strip() for g in (acct_meta.get("groups") or ()) if str(g).strip()]
+    gset = set(groups_list)
+    b_obj = boost_obj if isinstance(boost_obj, dict) else None
+    grant_mode = str((b_obj or {}).get("gpuGrantMode") or "").strip().lower()
+
+    # Step A: reachable GPU partitions (live Slurm AllowGroups intersected with effective groups, or inventory fallback)
+    if isinstance(live_access_facts, dict) and live_access_facts.get("partitions"):
+        source = "live_slurm"
+        user_groups = {
+            g for g, members in (live_access_facts.get("group_members") or {}).items() if uname in members
+        }
+        if tier == "admin" or "lab_all_admin" in gset:
+            user_groups.add("grp-admin")
+        if tier == "internal":
+            user_groups.add("grp-internal")
+        if tier == "collab_trusted":
+            user_groups.add("grp-collab-trusted")
+        gpu_parts = {
+            p: allow
+            for p, allow in (live_access_facts.get("partitions") or {}).items()
+            if p == "gpu" or p.startswith("gpu-")
+        }
+        reachable = {
+            p for p, allow in gpu_parts.items() if allow is None or bool(user_groups & allow)
+        }
     else:
-        base = "仅CPU"
-    b_lbl = str((boost_obj or {}).get("gpuGrantLabel") or "").strip()
-    if b_lbl:
-        if base == "仅CPU":
-            return f"{b_lbl} (临时)"
-        if b_lbl not in base:
-            return f"{base}+{b_lbl} (临时)"
-    return base
+        source = "inventory_fallback"
+        reachable = set()
+        if tier in ("admin", "internal") or "lab_all_admin" in gset:
+            reachable = {"gpu", "gpu-3090", "gpu-a100", "gpu-pro6000", "gpu-ppu"}
+        else:
+            if gset & {"pool_ai_a100", "pool_ai_3090", "pool_ai_pro6000"}:
+                reachable |= {"gpu", "gpu-3090", "gpu-a100", "gpu-pro6000"}
+            if "pool_ai_ppu" in gset:
+                reachable.add("gpu-ppu")
+        if grant_mode in ("cuda", "3090", "a100", "pro6000"):
+            reachable |= {"gpu", "gpu-3090", "gpu-a100", "gpu-pro6000"}
+        elif grant_mode == "ppu":
+            reachable.add("gpu-ppu")
+
+    # Step B: effective QoS & base concurrency caps
+    default_qos = ""
+    is_unlimited = False
+    base_gpus: Optional[int] = None
+    base_cpus: Optional[int] = None
+    if isinstance(live_access_facts, dict):
+        u_base = (live_access_facts.get("base_assoc") or {}).get(uname) or {}
+        default_qos = str(u_base.get("default_qos") or "").strip()
+        qspec = (live_access_facts.get("qos_specs") or {}).get(default_qos) or {}
+        if default_qos:
+            is_unlimited = bool(qspec.get("is_unlimited") or default_qos == "admin")
+            base_gpus = qspec.get("max_gpus")
+            base_cpus = qspec.get("max_cpus")
+    if not default_qos:
+        override_qos = str(acct_meta.get("slurmDefaultQos") or "").strip()
+        eff_key = override_qos if override_qos in _DEFAULT_TIER_QOS else tier
+        default_qos, is_unlimited, base_gpus, base_cpus = _DEFAULT_TIER_QOS.get(eff_key, ("", False, None, None))
+
+    # Apply card-type / partition locks for non-unlimited accounts
+    if not is_unlimited and b_obj is not None:
+        denied = {str(p).strip() for p in (b_obj.get("deniedPartitions") or []) if str(p).strip()}
+        allowed = {str(p).strip() for p in (b_obj.get("allowedPartitions") or []) if str(p).strip()}
+        reachable -= denied
+        if allowed:
+            reachable &= allowed
+
+    # Step C: format unified "<hardware scope> · <concurrency cap>"
+    cuda_parts = sorted(p for p in _CUDA_SUBPARTS if p in reachable)
+    has_mixed_gpu = "gpu" in reachable
+    if len(cuda_parts) == 1 and not has_mixed_gpu:
+        cuda_scope = {"gpu-3090": "3090", "gpu-a100": "A100", "gpu-pro6000": "Pro6000"}[cuda_parts[0]]
+    elif cuda_parts or has_mixed_gpu:
+        cuda_scope = "CUDA"
+    else:
+        cuda_scope = ""
+    has_ppu = "gpu-ppu" in reachable
+
+    b_tres = _parse_tres_counts(str((b_obj or {}).get("maxTres") or ""))
+    orig_tres = _parse_tres_counts(str((b_obj or {}).get("baseMaxTres") or ""))
+    b_part = str((b_obj or {}).get("partition") or "").strip()
+    b_exp = str((b_obj or {}).get("expiresAt") or "").strip()[:10]
+    orig_gpus = orig_tres.get("gpus")
+
+    if not cuda_scope and not has_ppu:
+        cap = "不限" if is_unlimited else (f"{base_cpus}核" if base_cpus else "")
+        label = f"CPU · {cap}" if cap else "CPU"
+        base_detail = f"CPU（无加速卡）· 上限 {base_cpus}核" if base_cpus else "CPU（无加速卡）"
+        return {
+            "label": label,
+            "chips": [{"text": label, "kind": "unlimited" if is_unlimited else "cpu", "temp": False}],
+            "hasGpu": False,
+            "isUnlimited": is_unlimited,
+            "source": source,
+            "baseDetail": base_detail,
+            "specialDetail": "",
+            "tempDetail": "",
+        }
+
+    cuda_gpus = base_gpus
+    ppu_gpus = base_gpus
+    cuda_is_temp = False
+    ppu_is_temp = False
+    special_detail = ""
+    temp_detail = ""
+
+    if b_obj is not None:
+        is_gen_boost = b_part == ""
+        is_cuda_boost = is_gen_boost or b_part in ("gpu", "gpu-3090", "gpu-a100", "gpu-pro6000")
+        is_ppu_boost = is_gen_boost or b_part == "gpu-ppu"
+        if b_tres.get("gpus") is not None:
+            if is_cuda_boost and cuda_scope:
+                cuda_gpus = b_tres["gpus"]
+                cuda_is_temp = True
+            if is_ppu_boost and has_ppu and (b_part == "gpu-ppu" or grant_mode == "ppu"):
+                ppu_gpus = b_tres["gpus"]
+                ppu_is_temp = True
+        if grant_mode in ("cuda", "3090", "a100", "pro6000") and cuda_scope:
+            cuda_is_temp = True
+        if grant_mode == "ppu" and has_ppu:
+            ppu_is_temp = True
+        if cuda_is_temp or ppu_is_temp:
+            if grant_mode:
+                g_cnt = b_tres.get("gpus")
+                g_name = {"3090": "RTX 3090", "a100": "A100", "pro6000": "Pro6000", "cuda": "CUDA", "ppu": "PPU"}.get(grant_mode, grant_mode.upper())
+                temp_detail = f"临时授权 {g_name}" + (f" · {g_cnt}卡" if g_cnt is not None else "")
+            elif orig_gpus is not None and b_tres.get("gpus") is not None and orig_gpus != b_tres["gpus"]:
+                temp_detail = f"通用 GPU {orig_gpus}→{b_tres['gpus']}卡"
+            else:
+                temp_detail = f"临时提权 {b_obj.get('summary') or '已启用'}"
+            if b_exp:
+                temp_detail = f"{temp_detail}（至 {b_exp}）"
+
+    if has_ppu and isinstance(live_access_facts, dict):
+        ppu_assoc = ((live_access_facts.get("part_assocs") or {}).get(uname) or {}).get("gpu-ppu")
+        if isinstance(ppu_assoc, dict):
+            ppu_qos = str(ppu_assoc.get("default_qos") or "").strip()
+            ppu_qspec = (live_access_facts.get("qos_specs") or {}).get(ppu_qos) or {}
+            if ppu_qspec.get("max_gpus") is not None:
+                ppu_gpus = ppu_qspec["max_gpus"]
+                if ppu_qos.startswith("boost_"):
+                    ppu_is_temp = True
+                elif ppu_qos and ppu_qos != default_qos and ppu_gpus != base_gpus:
+                    special_detail = f"gpu-ppu 专项上限 {ppu_gpus}卡（{ppu_qos}）"
+
+    def _cap_lbl(gpus: Optional[int], is_temp: bool) -> str:
+        if is_unlimited and not is_temp:
+            return "不限"
+        if gpus is None:
+            return "临时" if is_temp else "不限"
+        return f"{gpus}卡(临)" if is_temp else f"{gpus}卡"
+
+    cuda_cap = _cap_lbl(cuda_gpus, cuda_is_temp)
+    ppu_cap = _cap_lbl(ppu_gpus, ppu_is_temp)
+    chips: List[Dict[str, Any]] = []
+    if cuda_scope and has_ppu:
+        if cuda_cap == ppu_cap and cuda_is_temp == ppu_is_temp:
+            txt = f"{cuda_scope}+PPU · {cuda_cap}"
+            chips.append({"text": txt, "kind": "unlimited" if is_unlimited else "gpu", "temp": cuda_is_temp})
+            label = txt
+        else:
+            c_txt = f"{cuda_scope} · {cuda_cap}"
+            p_txt = f"PPU · {ppu_cap}"
+            chips.append({"text": c_txt, "kind": "unlimited" if (is_unlimited and not cuda_is_temp) else "gpu", "temp": cuda_is_temp})
+            chips.append({"text": p_txt, "kind": "unlimited" if (is_unlimited and not ppu_is_temp) else "gpu", "temp": ppu_is_temp})
+            label = f"{c_txt} / {p_txt}"
+    elif cuda_scope:
+        txt = f"{cuda_scope} · {cuda_cap}"
+        chips.append({"text": txt, "kind": "unlimited" if (is_unlimited and not cuda_is_temp) else "gpu", "temp": cuda_is_temp})
+        label = txt
+    else:
+        txt = f"PPU · {ppu_cap}"
+        chips.append({"text": txt, "kind": "unlimited" if (is_unlimited and not ppu_is_temp) else "gpu", "temp": ppu_is_temp})
+        label = txt
+
+    disp_base_gpus = orig_gpus if (orig_gpus is not None and not grant_mode) else base_gpus
+    if is_unlimited:
+        base_detail = "全分区（CUDA+PPU，含 CPU）· 无卡数上限（门禁豁免）"
+    elif grant_mode:
+        base_cpu_txt = f"（{base_cpus}核）" if base_cpus else ""
+        base_detail = f"基础 CPU{base_cpu_txt} + 临时授权 {cuda_scope or 'PPU'}"
+    else:
+        hw_txt = f"{cuda_scope}+PPU" if (cuda_scope and has_ppu) else (cuda_scope or "PPU")
+        cap_bits = []
+        if disp_base_gpus is not None:
+            cap_bits.append(f"{disp_base_gpus}卡")
+        if base_cpus is not None:
+            cap_bits.append(f"{base_cpus}核")
+        base_detail = f"基础 {hw_txt}（含 CPU）" + (f" · 上限 {' / '.join(cap_bits)}" if cap_bits else "")
+
+    return {
+        "label": label,
+        "chips": chips,
+        "hasGpu": True,
+        "isUnlimited": is_unlimited,
+        "source": source,
+        "baseDetail": base_detail,
+        "specialDetail": special_detail,
+        "tempDetail": temp_detail,
+    }
 
 
 def _build_governance_obj(
     *,
+    uname: str,
+    tier: str,
     acct_meta: Dict[str, Any],
     budget_obj: Optional[Dict[str, Any]],
     boost_obj: Optional[Dict[str, Any]],
     now_utc: dt.datetime,
+    live_access_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     hard_exp = str(acct_meta.get("expiresAt") or "").strip()[:10]
     review_d = str(acct_meta.get("reviewDate") or "").strip()[:10]
@@ -292,16 +638,26 @@ def _build_governance_obj(
         budget_label = "预算不限"
         bud_out = None
 
+    access_obj = _derive_compute_access(uname, tier, acct_meta, boost_obj, live_access_facts=live_access_facts)
+    clean_boost: Optional[Dict[str, Any]] = None
+    if isinstance(boost_obj, dict):
+        clean_boost = {
+            k: boost_obj[k]
+            for k in ("qos", "summary", "maxTres", "gpuGrantMode", "gpuGrantLabel", "expiresAt", "reason", "state")
+            if k in boost_obj
+        }
+
     return {
         "expiryMode": expiry_mode,
         "expiresAt": expires_at,
         "daysLeft": days_left,
         "expiryLabel": expiry_label,
-        "gpuCapability": _derive_gpu_capability(acct_meta.get("groups") or (), boost_obj),
+        "gpuCapability": access_obj["label"],
+        "computeAccess": access_obj,
         "budgetMode": b_mode,
         "budgetLabel": budget_label,
         "budget": bud_out,
-        "qosBoost": boost_obj,
+        "qosBoost": clean_boost,
     }
 
 
@@ -321,6 +677,7 @@ def build_cost_ledger_payload(
     budget_status_override: Optional[Dict[str, Any]] = None,
     qos_boost_state_file: str = DEFAULT_QOS_BOOST_STATE_FILE,
     qos_boosts_override: Optional[Dict[str, Dict[str, Any]]] = None,
+    live_access_facts: Optional[Dict[str, Any]] = None,
     now_dt: Optional[dt.datetime] = None,
     sacct_text: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -626,10 +983,13 @@ def build_cost_ledger_payload(
         if u_budget is not None:
             entry["budget"] = u_budget
         entry["governance"] = _build_governance_obj(
+            uname=uname,
+            tier=tier,
             acct_meta=acct_meta_map.get(uname) or {},
             budget_obj=u_budget,
             boost_obj=boost_by_user.get(uname),
             now_utc=now_utc,
+            live_access_facts=live_access_facts,
         )
         user_resources.append(entry)
 
@@ -784,7 +1144,66 @@ def run_self_test(cmod: Any, cfg: Dict[str, Any], cleaner: Any) -> Dict[str, Any
     assert "windows" in out["cloudCost"]
     bob_u = next(u for u in out["userResources"] if u["account"] == "bob")
     assert bob_u["governance"]["expiryLabel"] == "复核 2027-06-30"
-    assert bob_u["governance"]["gpuCapability"] == "CUDA", bob_u["governance"]
+    assert bob_u["governance"]["gpuCapability"] == "CUDA · 6卡(临)", bob_u["governance"]
+    assert bob_u["governance"]["computeAccess"]["chips"][0]["temp"] is True
+
+    # Verify unified '<hardware scope> · <concurrency cap>' profiles incl. PI vs co-admin
+    fake_live_facts = {
+        "partitions": {
+            "cpu": None,
+            "gpu": {"grp-admin", "grp-internal", "grp-gpu-cuda"},
+            "gpu-3090": {"grp-admin", "grp-internal", "grp-gpu-cuda"},
+            "gpu-a100": {"grp-admin", "grp-internal", "grp-gpu-cuda"},
+            "gpu-pro6000": {"grp-admin", "grp-internal", "grp-gpu-cuda"},
+            "gpu-ppu": {"grp-admin", "grp-internal", "grp-gpu-ppu"},
+        },
+        "group_members": {
+            "grp-admin": {"coadmin"},
+            "grp-internal": {"coadmin", "member_int"},
+            "grp-gpu-cuda": {"member_tr", "ext_3090"},
+            "grp-gpu-ppu": {"member_tr"},
+        },
+        "base_assoc": {
+            "pi_user": {"account": "lab_admin", "default_qos": "admin", "grp_tres": ""},
+            "coadmin": {"account": "lab_internal", "default_qos": "internal", "grp_tres": ""},
+            "member_int": {"account": "lab_internal", "default_qos": "internal", "grp_tres": ""},
+            "member_tr": {"account": "lab_trusted", "default_qos": "boost_tr", "grp_tres": "cpu=384,gres/gpu=6,mem=1T"},
+            "ext_cpu": {"account": "lab_external", "default_qos": "collab_ext", "grp_tres": ""},
+            "ext_3090": {"account": "lab_external", "default_qos": "boost_ext3090", "grp_tres": "cpu=32,gres/gpu=2,mem=64G"},
+        },
+        "part_assocs": {
+            "member_tr": {"gpu-ppu": {"account": "lab_trusted", "default_qos": "ppu_16g", "grp_tres": ""}},
+        },
+        "qos_specs": {
+            "admin": {"name": "admin", "max_gpus": None, "max_cpus": None, "is_unlimited": True},
+            "internal": {"name": "internal", "max_gpus": 8, "max_cpus": 768, "is_unlimited": False},
+            "collab_ext": {"name": "collab_ext", "max_gpus": 1, "max_cpus": 32, "is_unlimited": False},
+            "ppu_16g": {"name": "ppu_16g", "max_gpus": 16, "max_cpus": 384, "is_unlimited": False},
+            "boost_tr": {"name": "boost_tr", "max_gpus": 6, "max_cpus": 384, "is_unlimited": False},
+            "boost_ext3090": {"name": "boost_ext3090", "max_gpus": 2, "max_cpus": 32, "is_unlimited": False},
+        },
+    }
+    assert _derive_compute_access("pi_user", "admin", {"groups": ["lab_all_admin"]}, None, fake_live_facts)["label"] == "CUDA+PPU · 不限"
+    assert _derive_compute_access("coadmin", "admin", {"groups": ["lab_all_admin"]}, None, fake_live_facts)["label"] == "CUDA+PPU · 8卡"
+    assert _derive_compute_access("coadmin", "admin", {"groups": ["lab_all_admin"], "slurmDefaultQos": "internal"}, None, None)["label"] == "CUDA+PPU · 8卡"
+    assert _derive_compute_access("member_int", "internal", {"groups": ["pool_ai_3090"]}, None, fake_live_facts)["label"] == "CUDA+PPU · 8卡"
+    tr_acc = _derive_compute_access(
+        "member_tr",
+        "collab_trusted",
+        {"groups": []},
+        {"summary": "6卡", "maxTres": "cpu=384,gres/gpu=6,mem=1T", "baseMaxTres": "cpu=384,gres/gpu=4,mem=1T", "partition": "", "expiresAt": "2027-01-20T00:00:00Z"},
+        fake_live_facts,
+    )
+    assert tr_acc["label"] == "CUDA · 6卡(临) / PPU · 16卡", tr_acc
+    assert _derive_compute_access("ext_cpu", "collab_ext", {"groups": []}, None, fake_live_facts)["label"] == "CPU · 32核"
+    ext_acc = _derive_compute_access(
+        "ext_3090",
+        "collab_ext",
+        {"groups": []},
+        {"summary": "2卡·仅3090", "maxTres": "cpu=32,gres/gpu=2,mem=64G", "partition": "", "gpuGrantMode": "3090", "deniedPartitions": ["gpu", "gpu-a100", "gpu-pro6000"], "expiresAt": "2027-01-30T00:00:00Z"},
+        fake_live_facts,
+    )
+    assert ext_acc["label"] == "3090 · 2卡(临)", ext_acc
     assert bob_u["governance"]["budgetMode"] == "warn_only" and bob_u["budget"]["budgetYuan"] == 5000.0
     assert bob_u["governance"]["qosBoost"]["summary"] == "6卡"
     assert all(u["account"] != "ops_viewer_demo" for u in out["userResources"]), "ops_viewer_demo must be excluded from cost ledger"
@@ -827,6 +1246,7 @@ def main() -> int:
                             "tier": t,
                             "expiresAt": str(acc.get("expiresAt") or "").strip(),
                             "reviewDate": str(acc.get("reviewDate") or "").strip(),
+                            "slurmDefaultQos": str(acc.get("slurmDefaultQos") or "").strip(),
                             "groups": list(acc.get("groups") or []),
                         }
         except Exception:
@@ -846,6 +1266,7 @@ def main() -> int:
         rates = opl_cloud_cost.load_rates(args.rates_config or cmod.DEFAULT_RATES_PATH)
         id_map = opl_cloud_cost.load_identity_map(args.identity_map or cmod.DEFAULT_IDENTITY_MAP_PATH)
         ledger_db = None if args.no_metering_db else (args.metering_db or cmod.DEFAULT_METERING_DB)
+        live_access = _collect_live_access_facts()
         payload = build_cost_ledger_payload(
             cfg=cfg,
             cleaner=cleaner,
@@ -859,6 +1280,7 @@ def main() -> int:
             gateway_env_file=args.gateway_metering_env,
             account_meta=account_meta,
             qos_boost_state_file=args.qos_boost_state,
+            live_access_facts=live_access,
         )
 
     rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"

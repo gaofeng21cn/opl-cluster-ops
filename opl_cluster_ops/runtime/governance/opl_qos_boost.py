@@ -43,6 +43,8 @@ _CTRL_CFG = _CLUSTER_CFG.get("controlPlane") or {}
 VIP_DEFAULT = "" if ("vip" in _CTRL_CFG and _CTRL_CFG.get("vip") is None) else str(_CTRL_CFG.get("vip") or "192.0.2.86").strip()
 DEFAULT_STATE_DIR = str(_GOV_POL.get("stateDir") or "/var/lib/opl-cluster-qos-boost")
 DEFAULT_LOCK_FILE = str(_GOV_POL.get("lockFile") or "/run/opl-qos-boost.lock")
+DEFAULT_SECRETS_DIR = str(_CTRL_CFG.get("secretsDir") or "/srv/opl-cluster/secrets").strip()
+DEFAULT_BUDGET_GUARD_BIN = str(_GOV_POL.get("budgetGuardBin") or "/usr/local/sbin/opl-budget-guard").strip()
 HA_KEY_PATH = str(_CTRL_CFG.get("haSyncKeyPath") or "/srv/opl-cluster/secrets/id_ed25519_ha_sync").strip()
 CTRL_NODE_IPS = tuple(str(ip).strip() for ip in ((_CTRL_CFG.get("hostIps") or {}).values()) if str(ip).strip()) or (
     "192.0.2.82",
@@ -64,6 +66,37 @@ COLLAB_EXT_PREEMPT_PARENTS = tuple(
     str(q).strip()
     for q in (_GOV_POL.get("collabExtPreemptParents") or ["admin", "internal", "collab_trusted", "debug"])
     if str(q).strip()
+)
+DEFAULT_GPU_GRANT_SPECS: Dict[str, Dict[str, Any]] = {
+    "cuda": {
+        "group": "grp-gpu-cuda",
+        "denied_partitions": [],
+        "label": "CUDA",
+        "allowed_gpu_label": "NVIDIA CUDA",
+    },
+    "3090": {
+        "group": "grp-gpu-cuda",
+        "denied_partitions": ["gpu", "gpu-a100", "gpu-pro6000"],
+        "label": "仅3090",
+        "allowed_gpu_label": "仅 RTX 3090 (gpu-3090)",
+    },
+    "a100": {
+        "group": "grp-gpu-cuda",
+        "denied_partitions": ["gpu", "gpu-3090", "gpu-pro6000"],
+        "label": "仅A100",
+        "allowed_gpu_label": "仅 A100 (gpu-a100)",
+    },
+    "ppu": {
+        "group": "grp-gpu-ppu",
+        "denied_partitions": [],
+        "label": "PPU",
+        "allowed_gpu_label": "PPU (gpu-ppu)",
+    },
+}
+GPU_GRANT_SPECS: Dict[str, Dict[str, Any]] = (
+    {str(k).strip().lower(): dict(v) for k, v in _GOV_POL["gpuGrantSpecs"].items() if isinstance(v, dict)}
+    if isinstance(_GOV_POL.get("gpuGrantSpecs"), dict) and _GOV_POL["gpuGrantSpecs"]
+    else dict(DEFAULT_GPU_GRANT_SPECS)
 )
 MEM_UNITS_MB = {
     "M": 1,
@@ -654,6 +687,104 @@ def resolve_account_and_base_assoc(
     return acct, base, base, True
 
 
+class IpaGroupClient:
+    """Best-effort/Fail-Closed FreeIPA capability group helper using stdin kinit."""
+
+    def __init__(self, runner: RunnerFn = default_runner, dry_run: bool = False, secrets_dir: str = DEFAULT_SECRETS_DIR):
+        self.runner = runner
+        self.dry_run = dry_run
+        self.secrets_dir = secrets_dir
+        self.planned: List[List[str]] = []
+        self._container: Optional[str] = None
+
+    def _detect_container(self) -> str:
+        if self._container:
+            return self._container
+        res = self.runner(["podman", "ps", "--format", "{{.Names}}"], 10)
+        if res.returncode != 0:
+            raise BoostError(f"failed to list podman containers for FreeIPA: {res.stderr.strip()}")
+        for ln in (res.stdout or "").splitlines():
+            name = ln.strip()
+            if name in ("freeipa-01", "freeipa-02") or name.startswith("freeipa-"):
+                self._container = name
+                return name
+        raise BoostError("no running FreeIPA container (freeipa-01/02) found on this host")
+
+    def _read_admin_pw(self) -> str:
+        env_path = os.path.join(self.secrets_dir, "freeipa-admin.env")
+        if not os.path.isfile(env_path):
+            raise BoostError(f"FreeIPA admin env file not found: {env_path}")
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                s = ln.strip()
+                if s.startswith("IPA_ADMIN_PASSWORD="):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        raise BoostError(f"IPA_ADMIN_PASSWORD missing in {env_path}")
+
+    def _run_ipa_cmd(self, ipa_args: List[str], *, mutating: bool = False) -> CmdResult:
+        if self.dry_run and mutating:
+            self.planned.append(["ipa", *ipa_args])
+            return CmdResult(0, "", "")
+        cname = self._detect_container()
+        if hasattr(self.runner, "ipa_groups"):
+            return self.runner(["podman", "exec", cname, "ipa", *ipa_args], 15)
+        pw = self._read_admin_pw()
+        quoted_args = " ".join(f"'{a}'" for a in ipa_args)
+        script = f'set -euo pipefail; read -r PW; printf "%s\\n" "$PW" | kinit admin >/dev/null; ipa {quoted_args}'
+        try:
+            proc = subprocess.run(
+                ["podman", "exec", "-i", cname, "bash", "-c", script],
+                input=pw + "\n",
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            return CmdResult(proc.returncode, proc.stdout or "", proc.stderr or "")
+        except subprocess.TimeoutExpired as exc:
+            raise BoostError(f"FreeIPA command timed out: ipa {quoted_args}") from exc
+        except OSError as exc:
+            raise BoostError(f"FreeIPA command failed: {exc}") from exc
+
+    def is_member(self, group: str, user: str) -> bool:
+        if self.dry_run and not hasattr(self.runner, "ipa_groups"):
+            return False
+        res = self._run_ipa_cmd(["group-show", group, "--raw"], mutating=False)
+        if res.returncode != 0:
+            raise BoostError(f"failed to inspect FreeIPA group '{group}': {res.stderr.strip()}")
+        needle = f"uid={user},"
+        for ln in (res.stdout or "").splitlines():
+            s = ln.strip()
+            if s.lower().startswith("member:") and needle in s:
+                return True
+        return False
+
+    def add_member(self, group: str, user: str) -> None:
+        res = self._run_ipa_cmd(["group-add-member", group, f"--users={user}"], mutating=True)
+        if not self.dry_run and res.returncode != 0 and "already a member" not in (res.stdout + res.stderr).lower():
+            raise BoostError(f"failed to add {user} to FreeIPA group '{group}': {(res.stderr or res.stdout).strip()}")
+
+    def remove_member(self, group: str, user: str) -> None:
+        res = self._run_ipa_cmd(["group-remove-member", group, f"--users={user}"], mutating=True)
+        if not self.dry_run and res.returncode != 0 and "not a member" not in (res.stdout + res.stderr).lower():
+            raise BoostError(f"failed to remove {user} from FreeIPA group '{group}': {(res.stderr or res.stdout).strip()}")
+
+
+def trigger_budget_guard_reconcile(runner: RunnerFn, dry_run: bool = False) -> None:
+    if dry_run or hasattr(runner, "ipa_groups"):
+        return
+    if not os.path.isfile(DEFAULT_BUDGET_GUARD_BIN):
+        return
+    try:
+        res = runner([DEFAULT_BUDGET_GUARD_BIN, "reconcile", "--no-notify"], 20)
+        if res.returncode != 0:
+            print(f"WARN: budget guard reconcile returned rc={res.returncode}: {res.stderr.strip()}", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARN: failed to trigger budget guard reconcile: {exc}", file=sys.stderr)
+
+
 def compute_boost_qos_spec(
     base_spec: Dict[str, str],
     args: argparse.Namespace,
@@ -663,7 +794,7 @@ def compute_boost_qos_spec(
     has_override = any(
         getattr(args, field, None) is not None
         for field in ("gpus", "cpus", "mem", "max_jobs", "max_submit", "wall", "priority")
-    )
+    ) or bool(getattr(args, "grant_gpu", ""))
     base_tres = parse_tres(base_spec.get("max_tres_pu", ""))
     if not has_override and (base_spec["name"] == "admin" or not base_tres):
         raise BoostError(
@@ -839,6 +970,9 @@ def finalize_terminal_record(
     terminal_state: str,
     now_str: str,
     reason: str,
+    *,
+    ipa_client: Optional[IpaGroupClient] = None,
+    remaining_records: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> None:
     user = rec["user"]
     account = rec["account"]
@@ -870,6 +1004,31 @@ def finalize_terminal_record(
         client.update_qos_preempt(parent, boost_qos, add=False)
 
     client.delete_qos(boost_qos)
+
+    removed_groups: List[str] = []
+    if ipa_client is not None:
+        other_recs = list(remaining_records or ())
+        for g_info in rec.get("granted_ipa_groups") or []:
+            if not isinstance(g_info, dict):
+                continue
+            g_name = str(g_info.get("group") or "").strip()
+            if not g_name or g_info.get("existed_before", True):
+                continue
+            still_referenced = any(
+                o.get("user") == user
+                and o.get("key") != rec.get("key")
+                and any(
+                    isinstance(og, dict) and og.get("group") == g_name
+                    for og in (o.get("granted_ipa_groups") or [])
+                )
+                for o in other_recs
+            )
+            if not still_referenced:
+                ipa_client.remove_member(g_name, user)
+                removed_groups.append(g_name)
+    if removed_groups:
+        rec["removed_ipa_groups"] = removed_groups
+
     rec["state"] = terminal_state
     rec["completed_at"] = now_str
     rec["close_reason"] = reason
@@ -883,6 +1042,8 @@ def transition_to_revoke_or_expire(
     terminal_state: str,
     reason: str,
     now_str: str,
+    *,
+    ipa_client: Optional[IpaGroupClient] = None,
 ) -> str:
     rec = state["records"][key]
     user = rec["user"]
@@ -939,7 +1100,16 @@ def transition_to_revoke_or_expire(
         return "draining"
 
     # Step 4: No active boosted jobs -> clean up completely and move to history
-    finalize_terminal_record(client, rec, terminal_state, now_str, reason)
+    other_records = [r for k, r in state["records"].items() if k != key]
+    finalize_terminal_record(
+        client,
+        rec,
+        terminal_state,
+        now_str,
+        reason,
+        ipa_client=ipa_client,
+        remaining_records=other_records,
+    )
     audit = {
         "ts": now_str,
         "action": terminal_state,
@@ -966,6 +1136,10 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
         raise BoostError(f"must run on VIP holder ({vip}); use `ssh ctrl-vip` or pass --ignore-vip")
 
     client = SlurmClient(runner=runner, dry_run=args.dry_run)
+    ipa = IpaGroupClient(runner=runner, dry_run=args.dry_run)
+    grant_gpu_mode = str(getattr(args, "grant_gpu", "") or "").strip().lower()
+    if grant_gpu_mode and grant_gpu_mode not in GPU_GRANT_SPECS:
+        raise BoostError(f"unsupported --grant-gpu mode '{grant_gpu_mode}' (expected: {', '.join(sorted(GPU_GRANT_SPECS))})")
     ts_now = now_utc()
     now_str = format_ts(ts_now)
 
@@ -990,19 +1164,25 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
             created_at = existing_rec.get("created_at", now_str)
         else:
             src_assoc = exact_assoc if exact_assoc is not None else base_assoc
-            base_default_qos = src_assoc["default_qos"]
-            if not base_default_qos:
-                raise BoostError(f"association for {acct}:{user}:{partition} has empty DefaultQOS")
-            if base_default_qos.startswith("boost_"):
-                raise BoostError(
-                    f"association DefaultQOS is already '{base_default_qos}' without a tracked record; inspect manually"
-                )
-            base_qos_spec = client.get_qos_spec(base_default_qos)
-            if base_qos_spec is None:
-                raise BoostError(f"baseline QoS '{base_default_qos}' not found in slurmdbd")
-            base_qos_list = parse_csv_list(src_assoc["qos"])
-            if base_default_qos not in base_qos_list:
-                base_qos_list.append(base_default_qos)
+            parent_rec = state["records"].get(make_key(acct, user, "")) if (partition and exact_assoc is None) else None
+            if parent_rec is not None and src_assoc["default_qos"].startswith("boost_"):
+                base_default_qos = parent_rec["baseline"]["default_qos"]
+                base_qos_spec = parent_rec["baseline"]["base_qos_spec"]
+                base_qos_list = list(parent_rec["baseline"]["qos_list"])
+            else:
+                base_default_qos = src_assoc["default_qos"]
+                if not base_default_qos:
+                    raise BoostError(f"association for {acct}:{user}:{partition} has empty DefaultQOS")
+                if base_default_qos.startswith("boost_"):
+                    raise BoostError(
+                        f"association DefaultQOS is already '{base_default_qos}' without a tracked record; inspect manually"
+                    )
+                base_qos_spec = client.get_qos_spec(base_default_qos)
+                if base_qos_spec is None:
+                    raise BoostError(f"baseline QoS '{base_default_qos}' not found in slurmdbd")
+                base_qos_list = parse_csv_list(src_assoc["qos"])
+                if base_default_qos not in base_qos_list:
+                    base_qos_list.append(base_default_qos)
             boost_qos = make_boost_qos_name(user, partition)
             baseline = {
                 "default_qos": base_default_qos,
@@ -1021,6 +1201,39 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
         expires_dt = resolve_expiry(args, ts_now, existing_expires)
         if expires_dt <= ts_now:
             raise BoostError(f"expiry timestamp {format_ts(expires_dt)} must be in the future")
+
+        granted_ipa_groups: List[Dict[str, Any]] = list(existing_rec.get("granted_ipa_groups") or []) if existing_rec else []
+        gpu_grant_label = str(existing_rec.get("gpu_grant_label") or "") if existing_rec else ""
+        allowed_gpu_label = str(existing_rec.get("allowed_gpu_label") or "") if existing_rec else ""
+        denied_partitions: List[str] = list(existing_rec.get("denied_partitions") or []) if existing_rec else []
+        eff_grant_mode = grant_gpu_mode or (str(existing_rec.get("gpu_grant_mode") or "") if existing_rec else "")
+        if grant_gpu_mode:
+            spec_g = GPU_GRANT_SPECS[grant_gpu_mode]
+            g_name = str(spec_g["group"])
+            existing_entry = next((x for x in granted_ipa_groups if isinstance(x, dict) and x.get("group") == g_name), None)
+            if existing_entry is None:
+                other_entry = next(
+                    (
+                        og
+                        for ok, orec in state["records"].items()
+                        if ok != key and orec.get("user") == user
+                        for og in (orec.get("granted_ipa_groups") or [])
+                        if isinstance(og, dict) and og.get("group") == g_name
+                    ),
+                    None,
+                )
+                if other_entry is not None:
+                    existed_member = bool(other_entry.get("existed_before", True))
+                else:
+                    existed_member = ipa.is_member(g_name, user)
+                    if not existed_member:
+                        ipa.add_member(g_name, user)
+                granted_ipa_groups.append({"group": g_name, "existed_before": existed_member})
+            elif not existing_entry.get("existed_before", True):
+                ipa.add_member(g_name, user)
+            gpu_grant_label = str(spec_g.get("label") or grant_gpu_mode.upper())
+            allowed_gpu_label = str(spec_g.get("allowed_gpu_label") or gpu_grant_label)
+            denied_partitions = list(spec_g.get("denied_partitions") or [])
 
         # 1. Create or update boost QoS
         client.ensure_qos(boost_qos, qos_params)
@@ -1086,6 +1299,11 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
             "applied_grp_tres": grp_tres_str,
             "applied_grp_tres_keys": applied_grp_keys,
             "preempt_parents": preempt_parents,
+            "granted_ipa_groups": granted_ipa_groups,
+            "gpu_grant_mode": eff_grant_mode,
+            "gpu_grant_label": gpu_grant_label,
+            "allowed_gpu_label": allowed_gpu_label,
+            "denied_partitions": denied_partitions,
             "target_terminal": "",
             "drain_started_at": "",
         }
@@ -1097,6 +1315,8 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
             "expires_at": rec["expires_at"],
             "boost_max_tres_pu": qos_params.get("MaxTRESPerUser", ""),
             "assoc_grp_tres": grp_tres_str,
+            "gpu_grant_mode": eff_grant_mode,
+            "denied_partitions": denied_partitions,
             "migrated_pending_jobs": migrated_jobs,
             "reason": rec["reason"],
         }
@@ -1106,6 +1326,10 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
             print(f"  baseline QoS={base_default_qos} assoc_qos={','.join(base_qos_list)}")
             print(f"  boost params={json.dumps(qos_params, ensure_ascii=False)}")
             print(f"  assoc GrpTRES={grp_tres_str or '(unchanged)'}")
+            if eff_grant_mode:
+                print(f"  gpuGrant={eff_grant_mode} label={gpu_grant_label} deniedPartitions={denied_partitions}")
+            for cmd in ipa.planned:
+                print(f"  CMD(IPA): {' '.join(cmd)}")
             for cmd in client.planned:
                 print(f"  CMD: {' '.join(cmd)}")
             return 0
@@ -1115,10 +1339,13 @@ def cmd_grant(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock_
         append_audit(state_dir, audit)
         if not args.ignore_vip:
             sync_state_to_peer(state_dir, runner)
+        if denied_partitions or granted_ipa_groups:
+            trigger_budget_guard_reconcile(runner, dry_run=args.dry_run)
 
+    extra_lbl = f" | GpuGrant={gpu_grant_label}" if gpu_grant_label else ""
     print(
         f"OK granted {boost_qos} for {key} | MaxTRESPU={qos_params.get('MaxTRESPerUser', '-')} "
-        f"| AssocGrpTRES={grp_tres_str or '-'} | Priority={qos_params.get('Priority', '-')} "
+        f"| AssocGrpTRES={grp_tres_str or '-'} | Priority={qos_params.get('Priority', '-')}{extra_lbl} "
         f"| Expires={rec['expires_at']} | MigratedPending={len(migrated_jobs)}"
     )
     return 0
@@ -1203,21 +1430,35 @@ def cmd_revoke(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, lock
         raise BoostError(f"must run on VIP holder ({vip}); use `ssh ctrl-vip` or pass --ignore-vip")
 
     client = SlurmClient(runner=runner, dry_run=args.dry_run)
+    ipa = IpaGroupClient(runner=runner, dry_run=args.dry_run)
     now_str = format_ts(now_utc())
+    had_part_guard = False
 
     with FileLock(lock_file):
         state = load_state(state_dir)
         key = find_record_key(state, user, account_arg, partition)
+        had_part_guard = bool(state["records"][key].get("denied_partitions") or state["records"][key].get("granted_ipa_groups"))
         outcome = transition_to_revoke_or_expire(
-            client, state, state_dir, key, "revoked", args.reason or "manual revoke", now_str
+            client,
+            state,
+            state_dir,
+            key,
+            "revoked",
+            args.reason or "manual revoke",
+            now_str,
+            ipa_client=ipa,
         )
         if args.dry_run:
             print(f"[DRY-RUN] revoke {key} -> {outcome}")
             for cmd in client.planned:
                 print(f"  CMD: {' '.join(cmd)}")
+            for cmd in ipa.planned:
+                print(f"  CMD(IPA): {' '.join(cmd)}")
             return 0
         if not args.ignore_vip:
             sync_state_to_peer(state_dir, runner)
+        if had_part_guard:
+            trigger_budget_guard_reconcile(runner, dry_run=args.dry_run)
 
     print(f"OK revoke {key} -> {outcome}")
     return 0
@@ -1228,9 +1469,11 @@ def cmd_reconcile(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, l
         return 0
 
     client = SlurmClient(runner=runner, dry_run=args.dry_run)
+    ipa = IpaGroupClient(runner=runner, dry_run=args.dry_run)
     ts_now = now_utc()
     now_str = format_ts(ts_now)
     changed = False
+    need_budget_sync = False
     actions: List[str] = []
 
     with FileLock(lock_file):
@@ -1242,12 +1485,17 @@ def cmd_reconcile(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, l
                 active_jobs = list_active_boost_jobs(client, rec["user"], rec["boost_qos"])
                 if not active_jobs:
                     term = rec.get("target_terminal") or "expired"
+                    if rec.get("denied_partitions") or rec.get("granted_ipa_groups"):
+                        need_budget_sync = True
+                    other_records = [r for k, r in state["records"].items() if k != key]
                     finalize_terminal_record(
                         client,
                         rec,
                         term,
                         now_str,
                         rec.get("close_reason") or "drain completed",
+                        ipa_client=ipa,
+                        remaining_records=other_records,
                     )
                     if not args.dry_run:
                         del state["records"][key]
@@ -1269,6 +1517,8 @@ def cmd_reconcile(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, l
             elif st == "active":
                 exp = parse_ts(rec["expires_at"])
                 if exp <= ts_now:
+                    if rec.get("denied_partitions") or rec.get("granted_ipa_groups"):
+                        need_budget_sync = True
                     outcome = transition_to_revoke_or_expire(
                         client,
                         state,
@@ -1277,11 +1527,14 @@ def cmd_reconcile(args: argparse.Namespace, runner: RunnerFn, state_dir: Path, l
                         "expired",
                         f"expired at {rec['expires_at']}",
                         now_str,
+                        ipa_client=ipa,
                     )
                     changed = True
                     actions.append(f"{key}: expired -> {outcome}")
         if changed and not args.dry_run and not args.ignore_vip:
             sync_state_to_peer(state_dir, runner)
+        if need_budget_sync and not args.dry_run:
+            trigger_budget_guard_reconcile(runner, dry_run=args.dry_run)
 
     if actions:
         for line in actions:
@@ -1306,9 +1559,11 @@ def cmd_list(args: argparse.Namespace, state_dir: Path) -> int:
     print(f"{'KEY':<28} {'BOOST_QOS':<22} {'STATE':<10} {'MAX_TRES_PU':<26} {'EXPIRES_AT':<22} REASON")
     for r in items:
         tres = r.get("boost_params", {}).get("MaxTRESPerUser", "-")
+        glbl = r.get("gpu_grant_label") or ""
+        tres_disp = f"{tres} [{glbl}]" if glbl else tres
         print(
             f"{r.get('key', '-'):<28} {r.get('boost_qos', '-'):<22} {r.get('state', '-'):<10} "
-            f"{tres:<26} {r.get('expires_at', '-'):<22} {r.get('reason', '')}"
+            f"{tres_disp:<26} {r.get('expires_at', '-'):<22} {r.get('reason', '')}"
         )
     return 0
 
@@ -1334,6 +1589,10 @@ class FakeSlurm:
     """In-memory Slurm simulator for offline --self-test."""
 
     def __init__(self) -> None:
+        self.ipa_groups: Dict[str, set] = {
+            "grp-gpu-cuda": {"member09"},
+            "grp-gpu-ppu": {"member09"},
+        }
         self.qos: Dict[str, Dict[str, str]] = {
             "normal": {
                 "name": "normal", "priority": "0", "preempt": "", "preempt_mode": "cluster",
@@ -1450,6 +1709,25 @@ class FakeSlurm:
     def __call__(self, cmd: List[str], timeout: int = 15) -> CmdResult:
         if cmd[:4] == ["ip", "-4", "addr", "show"]:
             return CmdResult(0, f" inet {VIP_DEFAULT}/24 scope global secondary bond0\n", "")
+        if cmd[:3] == ["podman", "ps", "--format"]:
+            return CmdResult(0, "freeipa-01\n", "")
+        if cmd[:4] == ["podman", "exec", "freeipa-01", "ipa"]:
+            sub = cmd[4:]
+            if sub[0] == "group-show":
+                grp = sub[1]
+                members = sorted(self.ipa_groups.get(grp, set()))
+                out = "\n".join(f"member: uid={u},cn=users,cn=accounts,dc=example,dc=test" for u in members)
+                return CmdResult(0, out + ("\n" if out else ""), "")
+            if sub[0] == "group-add-member":
+                grp = sub[1]
+                usr = sub[2].split("=", 1)[1]
+                self.ipa_groups.setdefault(grp, set()).add(usr)
+                return CmdResult(0, "", "")
+            if sub[0] == "group-remove-member":
+                grp = sub[1]
+                usr = sub[2].split("=", 1)[1]
+                self.ipa_groups.setdefault(grp, set()).discard(usr)
+                return CmdResult(0, "", "")
         if cmd[:2] == ["squeue", "-h"]:
             user = cmd[cmd.index("-u") + 1]
             lines = [
@@ -1630,8 +1908,33 @@ def run_self_test() -> int:
         assert cmd_extend(ex_e, fake, sdir, lock, VIP_DEFAULT) == 0
         new_exp = load_state(sdir)["records"]["lab_trusted:member09:"]["expires_at"]
         assert parse_ts(new_exp) - parse_ts(old_exp) == dt.timedelta(days=5)
+        assert cmd_revoke(parser.parse_args(["revoke", "member09"]), fake, sdir, lock, VIP_DEFAULT) == 0
 
-    print("PASS opl-qos-boost --self-test: parsing, idempotency, draining, collab_ext preempt, partition assoc & admin guard verified.")
+        # 10. Temp FreeIPA GPU capability group: extuser gets 3090 (auto-added, denied_partitions set, auto-removed on revoke)
+        assert "extuser" not in fake.ipa_groups["grp-gpu-cuda"]
+        g3090 = parser.parse_args(["grant", "extuser", "--grant-gpu", "3090", "--gpus", "2", "--days", "30"])
+        assert cmd_grant(g3090, fake, sdir, lock, VIP_DEFAULT) == 0
+        assert "extuser" in fake.ipa_groups["grp-gpu-cuda"]
+        rec_e = load_state(sdir)["records"]["lab_external:extuser:"]
+        assert rec_e["granted_ipa_groups"] == [{"group": "grp-gpu-cuda", "existed_before": False}]
+        assert rec_e["denied_partitions"] == ["gpu", "gpu-a100", "gpu-pro6000"]
+        assert rec_e["gpu_grant_label"] == "仅3090"
+        g3090_p = parser.parse_args(["grant", "extuser", "--partition", "gpu-3090", "--grant-gpu", "3090", "--gpus", "2", "--days", "30"])
+        assert cmd_grant(g3090_p, fake, sdir, lock, VIP_DEFAULT) == 0
+        assert cmd_revoke(parser.parse_args(["revoke", "extuser"]), fake, sdir, lock, VIP_DEFAULT) == 0
+        assert "extuser" in fake.ipa_groups["grp-gpu-cuda"]
+        assert cmd_revoke(parser.parse_args(["revoke", "extuser", "--partition", "gpu-3090"]), fake, sdir, lock, VIP_DEFAULT) == 0
+        assert "extuser" not in fake.ipa_groups["grp-gpu-cuda"]
+
+        # 11. Existing member of grp-gpu-cuda keeps group after revoke (existed_before=True)
+        assert "member09" in fake.ipa_groups["grp-gpu-cuda"]
+        gc = parser.parse_args(["grant", "member09", "--grant-gpu", "cuda", "--days", "10"])
+        assert cmd_grant(gc, fake, sdir, lock, VIP_DEFAULT) == 0
+        assert load_state(sdir)["records"]["lab_trusted:member09:"]["granted_ipa_groups"] == [{"group": "grp-gpu-cuda", "existed_before": True}]
+        assert cmd_revoke(parser.parse_args(["revoke", "member09"]), fake, sdir, lock, VIP_DEFAULT) == 0
+        assert "member09" in fake.ipa_groups["grp-gpu-cuda"]
+
+    print("PASS opl-qos-boost --self-test: parsing, idempotency, draining, collab_ext preempt, partition assoc, temp IPA group refcount & admin guard verified.")
     return 0
 
 
@@ -1660,6 +1963,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--days", help="Expiry days from now (or +N from max(expires, now))")
     pg.add_argument("--until", help="Explicit expiry timestamp YYYY-MM-DD[THH:MM]")
     pg.add_argument("--partition", default="", help="Optional single partition scope")
+    pg.add_argument("--grant-gpu", dest="grant_gpu", choices=sorted(GPU_GRANT_SPECS.keys()), default="", help="Temporarily grant FreeIPA GPU capability group & optional card-type partition lock")
     pg.add_argument("--account", default=None, help="Slurm account (auto-resolved if unique)")
     pg.add_argument("--reason", default="", help="Audit reason")
     pg.add_argument("--no-migrate-pending", action="store_true")

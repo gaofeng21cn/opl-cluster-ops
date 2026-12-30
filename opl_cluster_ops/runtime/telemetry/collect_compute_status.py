@@ -2852,7 +2852,7 @@ def _build_role_tag(uname, tier, cleaner):
     if uname in cleaner.dormant_users:
         return "休眠待归档"
     if tier == "admin":
-        return "管理员"
+        return "联合管理员" if PI_USERNAME else "管理员"
     if tier == "internal":
         return "组内成员"
     if tier == "collab_trusted":

@@ -807,6 +807,9 @@ pre {
   font-size: 0.84rem;
   line-height: 1.55;
 }
+.code-block > pre {
+  padding-inline-end: 64px;
+}
 pre code {
   background: transparent;
   padding: 0;
@@ -861,6 +864,8 @@ th, td {
   text-align: left;
   vertical-align: top;
   color: var(--text-sec);
+  min-inline-size: 104px;
+  overflow-wrap: break-word;
   border-block-end: 1px solid var(--border-subtle);
   border-inline-end: 1px solid var(--border-subtle);
 }
@@ -2600,7 +2605,7 @@ def _wrap_page(
                 <span class="opl-switcher__glyph" aria-hidden="true">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="5" rx="1.4"/><rect x="3" y="10" width="18" height="5" rx="1.4"/><rect x="3" y="17" width="18" height="4" rx="1.4"/><circle cx="7" cy="5.5" r="0.8" fill="currentColor"/><circle cx="7" cy="12.5" r="0.8" fill="currentColor"/></svg>
                 </span>
-                <span class="opl-switcher__copy"><span class="opl-switcher__name">机房监控与拓扑</span><span class="opl-switcher__desc">五机柜 42U 立面与存储吞吐</span></span>
+                <span class="opl-switcher__copy"><span class="opl-switcher__name">机房监控与拓扑</span><span class="opl-switcher__desc">42U 物理立面与存储吞吐</span></span>
               </a>
               <a class="opl-switcher__item" href="/ipa/ui/" target="_blank" rel="noopener noreferrer">
                 <span class="opl-switcher__glyph" aria-hidden="true">

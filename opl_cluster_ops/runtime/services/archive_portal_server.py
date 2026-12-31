@@ -1684,7 +1684,6 @@ code {
   justify-content: center;
   min-inline-size: 22px;
   padding: 1px 7px;
-  border-radius: (--opl-r-pill);
   border-radius: var(--opl-r-pill);
   border: 1px solid var(--opl-border);
   background: var(--opl-bg-inset);
@@ -1798,7 +1797,7 @@ code {
               <span class="opl-switcher__glyph" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="5" rx="1.4"/><rect x="3" y="10" width="18" height="5" rx="1.4"/><rect x="3" y="17" width="18" height="4" rx="1.4"/><circle cx="7" cy="5.5" r="0.8" fill="currentColor"/><circle cx="7" cy="12.5" r="0.8" fill="currentColor"/></svg>
               </span>
-              <span class="opl-switcher__copy"><span class="opl-switcher__name">机房监控与拓扑</span><span class="opl-switcher__desc">五机柜 42U 立面与存储吞吐</span></span>
+              <span class="opl-switcher__copy"><span class="opl-switcher__name">机房监控与拓扑</span><span class="opl-switcher__desc">42U 物理立面与存储吞吐</span></span>
             </a>
             <a class="opl-switcher__item" href="/ipa/ui/" target="_blank" rel="noopener noreferrer">
               <span class="opl-switcher__glyph" aria-hidden="true">
@@ -1936,7 +1935,7 @@ code {
         <button type="button" class="pill-btn" data-mod="tabular" onclick="setCatalogModality('tabular')">结构化表格与评测</button>
         <button type="button" class="pill-btn" data-mod="models-and-containers" onclick="setCatalogModality('models-and-containers')">基础模型与容器</button>
       </div>
-      <div id="mpiSummaryBox" hidden style="margin-top:10px;padding:12px 14px;border:1px solid var(--border, #dce3ec);border-radius:10px;background:var(--surface-soft, #f7f9fc)"></div>
+      <div id="mpiSummaryBox" hidden style="margin-top:10px;padding:12px 14px;border:1px solid var(--opl-border);border-radius:10px;background:var(--opl-bg-subtle)"></div>
       <div class="table-wrap" style="margin-top:10px">
         <table class="data-table data-table--sticky-actions">
           <colgroup>

@@ -1271,7 +1271,7 @@ html[data-embed="1"] main {
   border: 1px solid var(--opl-border);
   border-radius: var(--opl-r-card);
   padding: 12px 14px;
-  box-shadow: var(--opl-shadow-card);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .06), var(--opl-shadow-card);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
@@ -1356,10 +1356,12 @@ html[data-embed="1"] main {
 .search-bar select {
   flex: 1 1 190px;
 }
-.search-bar input:focus,
-.search-bar select:focus {
+.search-bar input:focus-visible,
+.search-bar select:focus-visible,
+.search-bar button[type="submit"]:focus-visible,
+.opl-switcher__btn:focus-visible {
   outline: 2px solid var(--opl-accent);
-  outline-offset: 0;
+  outline-offset: 2px;
   border-color: var(--opl-accent);
 }
 .search-bar button[type="submit"] {

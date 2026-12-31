@@ -939,10 +939,23 @@ def _email_head_html() -> str:
         "<head>"
         "<meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='color-scheme' content='light dark'>"
+        "<meta name='supported-color-schemes' content='light dark'>"
         "<meta name='x-apple-disable-message-reformatting'>"
         "<style>"
+        ":root{color-scheme:light dark;--opl-bg-canvas:#f8f9fb;--opl-bg-surface:#ffffff;--opl-bg-subtle:#f4f5f8;--opl-ink-primary:#171717;--opl-ink-secondary:#3f4756;--opl-ink-muted:#6b7280;--opl-border:#e5e7eb;--opl-accent:#0369a1;}"
         "a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important;}"
-        ".hdr-title a{color:#102a43!important;text-decoration:none!important;}"
+        ".hdr-title a{color:inherit!important;text-decoration:none!important;}"
+        ".opl-tabular{font-variant-numeric:tabular-nums;}"
+        "@media (prefers-color-scheme:dark){"
+        ".opl-mail-body{background:#0c0d10!important;color:#f3f4f6!important;}"
+        ".opl-mail-card,.opl-mail-hdr{background:#161921!important;border-color:rgba(255,255,255,0.12)!important;color:#f3f4f6!important;}"
+        ".opl-mail-ftr,.opl-mail-cmd{background:#13151b!important;border-color:rgba(255,255,255,0.10)!important;}"
+        ".hdr-title,.opl-mail-title,.opl-mail-val{color:#f3f4f6!important;}"
+        ".opl-mail-muted{color:#9ca3af!important;}"
+        ".opl-mail-code{background:#1e222d!important;border-color:rgba(255,255,255,0.14)!important;color:#e2e8f0!important;}"
+        ".opl-mail-link{color:#38bdf8!important;}"
+        "}"
         "</style>"
         "</head>"
     )
@@ -951,10 +964,10 @@ def _email_head_html() -> str:
 def _badge_palette(accent_color: str) -> Tuple[str, str, str]:
     c = (accent_color or "").strip().lower()
     if c == "#c53030":
-        return "#fde8e8", "#b91c1c", "#feb2b2"
+        return "#fef2f2", "#b91c1c", "#fecaca"
     if c == "#c05621":
-        return "#fff4e5", "#b45309", "#fbd38d"
-    return "#e8f4fd", "#0b5394", "#cfe6fa"
+        return "#fffbeb", "#b45309", "#fde68a"
+    return "#f0f9ff", "#0369a1", "#bae6fd"
 
 
 def _render_html_shell(
@@ -971,24 +984,24 @@ def _render_html_shell(
 ) -> str:
     pill_bg, pill_fg, pill_bd = _badge_palette(badge_color)
     rows_html = "".join(
-        f"<tr><td style='padding:7px 12px;color:#52606d;font-size:13px;white-space:nowrap;border-bottom:1px solid #f0f2f5;'>{html.escape(k)}</td>"
-        f"<td style='padding:7px 12px;color:#1f2933;font-size:13px;border-bottom:1px solid #f0f2f5;'>{html.escape(v)}</td></tr>"
+        f"<tr><td class='opl-mail-muted' style='padding:7px 12px;color:#6b7280;font-size:13px;white-space:nowrap;border-bottom:1px solid #eceef2;'>{html.escape(k)}</td>"
+        f"<td class='opl-mail-val opl-tabular' style='padding:7px 12px;color:#171717;font-size:13px;font-variant-numeric:tabular-nums;border-bottom:1px solid #eceef2;'>{html.escape(v)}</td></tr>"
         for k, v in meta_rows
     )
     meta_table = (
-        f"<table style='width:100%;margin-top:12px;border-collapse:collapse;border:1px solid #edf0f4;border-radius:6px;'>{rows_html}</table>"
+        f"<table class='opl-mail-card' style='width:100%;margin-top:12px;border-collapse:collapse;border:1px solid #e5e7eb;border-radius:8px;'>{rows_html}</table>"
         if rows_html
         else ""
     )
     cmd_html = "".join(
-        f"<li style='margin:6px 0;font-size:13px;color:#1f2933;'>"
-        f"<code style='background:#f4f6f8;border:1px solid #e1e6eb;border-radius:4px;padding:2px 6px;font-family:monospace;font-size:12px;'>{html.escape(cmd)}</code>"
+        f"<li class='opl-mail-val' style='margin:6px 0;font-size:13px;color:#171717;'>"
+        f"<code class='opl-mail-code' style='background:#f4f5f8;border:1px solid #e5e7eb;border-radius:5px;padding:2px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;'>{html.escape(cmd)}</code>"
         f" — {html.escape(note)}</li>"
         for cmd, note in commands
     )
     cmd_section = (
-        f"<div style='margin-top:16px;padding:12px 14px;background:#f8fafc;border-left:3px solid {badge_color};border-radius:4px;'>"
-        f"<div style='font-size:13px;font-weight:600;color:#1f2933;margin-bottom:6px;'>推荐排查与处理命令（登录后直接复制执行）</div>"
+        f"<div class='opl-mail-cmd' style='margin-top:16px;padding:12px 14px;background:#f8f9fb;border-left:3px solid {badge_color};border-radius:6px;'>"
+        f"<div class='opl-mail-title' style='font-size:13px;font-weight:600;color:#171717;margin-bottom:6px;'>推荐排查与处理命令（登录后直接复制执行）</div>"
         f"<ul style='margin:0;padding-left:18px;'>{cmd_html}</ul></div>"
         if commands
         else ""
@@ -996,23 +1009,23 @@ def _render_html_shell(
     intro_html = _render_plain_text_blocks(intro)
     return (
         f"<!doctype html><html>{_email_head_html()}"
-        "<body style='margin:0;padding:20px 14px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;'>"
-        f"<div style='max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {badge_color};border-radius:10px;overflow:hidden;'>"
-        "<div style='padding:18px 24px 16px;background:#ffffff;border-bottom:1px solid #edf2f7;'>"
+        "<body class='opl-mail-body' style='margin:0;padding:20px 14px;background:#f8f9fb;font-family:Inter,-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;'>"
+        f"<div class='opl-mail-card' style='max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-top:4px solid {badge_color};border-radius:12px;overflow:hidden;box-shadow:0 8px 24px -8px rgba(17,17,17,0.06);'>"
+        "<div class='opl-mail-hdr' style='padding:18px 24px 16px;background:#ffffff;border-bottom:1px solid #eceef2;'>"
         "<div>"
-        f"<span style='font-size:12px;font-weight:600;color:#486581;letter-spacing:.2px;'>{html.escape(STEWARD_TITLE)}</span>"
+        f"<span class='opl-mail-muted' style='font-size:12px;font-weight:600;color:#526071;letter-spacing:.2px;'>{html.escape(STEWARD_TITLE)}</span>"
         f"<span style='display:inline-block;margin-left:8px;padding:2px 9px;font-size:11.5px;font-weight:600;color:{pill_fg};background:{pill_bg};border:1px solid {pill_bd};border-radius:999px;'>集群提醒 · {html.escape(badge_text)}</span>"
         "</div>"
-        f"<h1 class='hdr-title' style='margin:10px 0 0;font-size:18px;line-height:1.4;font-weight:700;color:#102a43;'>{html.escape(title)}</h1>"
+        f"<h1 class='hdr-title' style='margin:10px 0 0;font-size:18px;line-height:1.4;font-weight:700;color:#171717;'>{html.escape(title)}</h1>"
         "</div>"
-        "<div style='padding:20px 24px;color:#1f2933;line-height:1.65;'>"
-        f"<p style='margin:0 0 12px;font-size:14px;font-weight:600;color:#102a43;'>{html.escape(greeting)}</p>"
+        "<div class='opl-mail-val' style='padding:20px 24px;color:#171717;line-height:1.65;'>"
+        f"<p class='opl-mail-title' style='margin:0 0 12px;font-size:14px;font-weight:600;color:#171717;'>{html.escape(greeting)}</p>"
         f"{intro_html}"
         f"{meta_table}"
         f"{cmd_section}"
         "</div>"
-        "<div style='padding:14px 24px;background:#f8fafc;border-top:1px solid #edf2f7;'>"
-        "<p style='margin:0;font-size:12.5px;color:#486581;'>"
+        "<div class='opl-mail-ftr' style='padding:14px 24px;background:#f8f9fb;border-top:1px solid #eceef2;'>"
+        "<p class='opl-mail-muted' style='margin:0;font-size:12.5px;color:#526071;'>"
         f"<a href='{html.escape(portal_url)}' style='color:#0b69a3;text-decoration:none;font-weight:600;'>集群门户</a>"
         " &nbsp;·&nbsp; "
         f"<a href='{html.escape(docs_url)}' style='color:#0b69a3;text-decoration:none;font-weight:600;'>使用教程</a>"
@@ -1447,21 +1460,21 @@ def _markdown_to_simple_html(title: str, md: str, severity: str = "info") -> str
     pill_bg, pill_fg, pill_bd = _badge_palette(badge_color)
     return (
         f"<!doctype html><html>{_email_head_html()}"
-        "<body style='margin:0;padding:20px 14px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;'>"
-        f"<div style='max-width:720px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {badge_color};border-radius:10px;overflow:hidden;'>"
-        "<div style='padding:18px 24px 16px;background:#ffffff;border-bottom:1px solid #edf2f7;'>"
+        "<body class='opl-mail-body' style='margin:0;padding:20px 14px;background:#f8f9fb;font-family:Inter,-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;'>"
+        f"<div class='opl-mail-card' style='max-width:720px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-top:4px solid {badge_color};border-radius:12px;overflow:hidden;box-shadow:0 8px 24px -8px rgba(17,17,17,0.06);'>"
+        "<div class='opl-mail-hdr' style='padding:18px 24px 16px;background:#ffffff;border-bottom:1px solid #eceef2;'>"
         "<div>"
-        f"<span style='font-size:12px;font-weight:600;color:#486581;letter-spacing:.2px;'>{html.escape(STEWARD_TITLE)}</span>"
+        f"<span class='opl-mail-muted' style='font-size:12px;font-weight:600;color:#526071;letter-spacing:.2px;'>{html.escape(STEWARD_TITLE)}</span>"
         f"<span style='display:inline-block;margin-left:8px;padding:2px 9px;font-size:11.5px;font-weight:600;color:{pill_fg};background:{pill_bg};border:1px solid {pill_bd};border-radius:999px;'>运维汇总 · {html.escape(sev_zh)}</span>"
         "</div>"
-        f"<h1 class='hdr-title' style='margin:10px 0 0;font-size:18px;line-height:1.4;font-weight:700;color:#102a43;'>{html.escape(title)}</h1>"
+        f"<h1 class='hdr-title' style='margin:10px 0 0;font-size:18px;line-height:1.4;font-weight:700;color:#171717;'>{html.escape(title)}</h1>"
         "</div>"
-        f"<div style='padding:18px 24px;line-height:1.65;'>{body_inner}</div>"
-        "<div style='padding:14px 24px;background:#f8fafc;border-top:1px solid #edf2f7;'>"
-        "<p style='margin:0;font-size:12.5px;color:#486581;'>"
-        f"<a href='{html.escape(PORTAL_URL)}' style='color:#0b69a3;text-decoration:none;font-weight:600;'>运维看板</a>"
+        f"<div class='opl-mail-val opl-tabular' style='padding:18px 24px;line-height:1.65;font-variant-numeric:tabular-nums;'>{body_inner}</div>"
+        "<div class='opl-mail-ftr' style='padding:14px 24px;background:#f8f9fb;border-top:1px solid #eceef2;'>"
+        "<p class='opl-mail-muted' style='margin:0;font-size:12.5px;color:#526071;'>"
+        f"<a class='opl-mail-link' href='{html.escape(PORTAL_URL)}' style='color:#0369a1;text-decoration:none;font-weight:600;'>运维看板</a>"
         " &nbsp;·&nbsp; "
-        f"<a href='{html.escape(COST_URL)}' style='color:#0b69a3;text-decoration:none;font-weight:600;'>成本中心</a>"
+        f"<a class='opl-mail-link' href='{html.escape(COST_URL)}' style='color:#0369a1;text-decoration:none;font-weight:600;'>成本中心</a>"
         "</p></div></div></body></html>"
     )
 

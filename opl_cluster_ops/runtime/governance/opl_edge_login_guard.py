@@ -54,6 +54,7 @@ _CLUSTER_CFG = _cfg_bus.load_cluster_config() if _cfg_bus else {}
 _GOV_POL = (_cfg_bus.load_policy("governance", _CLUSTER_CFG) if _cfg_bus else {}).get("edgeLoginGuard") or {}
 _BRAND_CFG = _CLUSTER_CFG.get("brand") or {}
 _EDGE_CFG = _CLUSTER_CFG.get("edge") or {}
+_CTRL_CFG = _CLUSTER_CFG.get("controlPlane") or {}
 
 GIB = 1024 * 1024 * 1024
 MIB = 1024 * 1024
@@ -61,6 +62,11 @@ MIB = 1024 * 1024
 BRAND_SHORT = str(_BRAND_CFG.get("shortName") or "OplCluster").strip()
 PORTAL_BASE_URL = str(_BRAND_CFG.get("portalBaseUrl") or "https://hpc.example.test").strip()
 EDGE_HOST = str(_EDGE_CFG.get("host") or "edge-01").strip()
+_CTRL_HOSTS = [str(h).strip() for h in (_CTRL_CFG.get("hosts") or []) if str(h).strip()]
+CONTROL_PLANE_HOSTS_LABEL = "/".join(_CTRL_HOSTS) if _CTRL_HOSTS else "control-plane"
+SSSD_NOTIFY_USER = str(
+    _GOV_POL.get("sssdNotifyUser") or _CTRL_CFG.get("defaultSshUser") or "admin"
+).strip()
 _BRIDGE_PORT = int(_EDGE_CFG.get("alertBridgePort") or 8095)
 
 DEFAULT_STATE_DIR = str(_GOV_POL.get("stateDir") or "/var/lib/opl-cluster-edge-login-guard")
@@ -72,6 +78,8 @@ DEFAULT_CGROUP_USER_DIR = "/sys/fs/cgroup/user.slice"
 DEFAULT_MEMBER_DIR = str(
     _EDGE_CFG.get("alertBridgeMemberDirPath") or "/srv/monitoring/alert-bridge/member-directory.json"
 )
+DEFAULT_PRIMARY_POOLS_MAP = str(_GOV_POL.get("primaryPoolsMapPath") or "/etc/opl-primary-pools.map")
+DEFAULT_LOCAL_PASSWD_PATH = "/etc/passwd"
 DEFAULT_NOTIFY_URL = os.environ.get("OPL_EDGE_GUARD_NOTIFY_URL") or urllib.parse.urlunsplit(
     ("http", f"127.0.0.1:{_BRIDGE_PORT}", "/notify-user", "", "")
 )
@@ -111,6 +119,10 @@ ORPHAN_SCAN_KILL_SEC = int(_GOV_POL.get("orphanScanKillSec") or 180)
 ACTIVE_POOL_SCAN_KILL_SEC = int(_GOV_POL.get("activePoolScanKillSec") or 600)
 SCAN_NOTIFY_COOLDOWN_SEC = 1800
 SCAN_FD_READ_LIMIT = 64
+
+# FreeIPA SSSD/NSS health probe & auto-restart cooldown thresholds
+SSSD_RECOVER_COOLDOWN_SEC = int(_GOV_POL.get("sssdRecoverCooldownSec") or 300)
+SSSD_NOTIFY_COOLDOWN_SEC = int(_GOV_POL.get("sssdNotifyCooldownSec") or 1800)
 
 SCAN_COMMS: Set[str] = {"find", "du", "tree", "fd", "fdfind", "rg", "ag", "locate", "updatedb"}
 SESSION_HOST_COMMS: Set[str] = {"sshd", "tmux", "tmux: server", "screen", "mosh-server", "code-server"}
@@ -335,11 +347,120 @@ def load_admin_uids(
     return admins
 
 
-def resolve_username(uid: int) -> str:
+def resolve_username(uid: int, pwuid_fn: Callable[[int], Any] = pwd.getpwuid) -> str:
     try:
-        return pwd.getpwuid(uid).pw_name
+        return pwuid_fn(uid).pw_name
     except KeyError:
         return f"uid-{uid}"
+
+
+def load_local_passwd_users(passwd_path: Path = Path(DEFAULT_LOCAL_PASSWD_PATH)) -> Tuple[Set[str], Set[int]]:
+    names: Set[str] = set()
+    uids: Set[int] = set()
+    try:
+        if passwd_path.is_file():
+            for raw in passwd_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = raw.split(":")
+                if len(parts) >= 3 and parts[0].strip():
+                    names.add(parts[0].strip())
+                    try:
+                        uids.add(int(parts[2]))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return names, uids
+
+
+def load_expected_ipa_users(
+    pools_map_path: Path = Path(DEFAULT_PRIMARY_POOLS_MAP),
+    member_dir_path: Path = Path(DEFAULT_MEMBER_DIR),
+    local_users: Optional[Set[str]] = None,
+) -> List[str]:
+    loc = local_users or set()
+    found: List[str] = []
+    seen: Set[str] = set()
+    try:
+        if pools_map_path.is_file():
+            for raw in pools_map_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                uname = s.split()[0].strip()
+                if uname and uname not in loc and uname not in seen:
+                    seen.add(uname)
+                    found.append(uname)
+    except OSError:
+        pass
+    if not found:
+        try:
+            if member_dir_path.is_file():
+                raw_obj = json.loads(member_dir_path.read_text(encoding="utf-8"))
+                members = raw_obj.get("members") if isinstance(raw_obj, dict) and isinstance(raw_obj.get("members"), dict) else raw_obj
+                if isinstance(members, dict):
+                    for uname in sorted(members.keys()):
+                        u = str(uname).strip()
+                        if u and u not in loc and u not in seen:
+                            seen.add(u)
+                            found.append(u)
+        except (OSError, ValueError, TypeError):
+            pass
+    return found
+
+
+def probe_nss_sssd_health(
+    expected_ipa_users: Sequence[str],
+    active_slice_uids: Sequence[int] = (),
+    local_uids: Optional[Set[int]] = None,
+    pwnam_fn: Callable[[str], Any] = pwd.getpwnam,
+    pwuid_fn: Callable[[int], Any] = pwd.getpwuid,
+    runner: Optional[RunnerFn] = None,
+    check_unit: bool = True,
+) -> Tuple[int, str]:
+    """Check FreeIPA SSSD/NSS resolution health on the edge login node.
+
+    Returns (1, 'ok'|'skip_no_ipa_inventory') when healthy, or (0, reason) when broken.
+    Fail-Open when no directory user inventory is present (e.g. standalone/CI test environments).
+    """
+    loc_uids = local_uids or set()
+    non_local_slices = [int(u) for u in active_slice_uids if int(u) >= 2000 and int(u) not in loc_uids]
+    if not expected_ipa_users and len(non_local_slices) < 2:
+        return 1, "skip_no_ipa_inventory"
+
+    if check_unit and runner is not None:
+        res_unit = runner(["systemctl", "is-active", "--quiet", "sssd.service"], 5)
+        if res_unit.returncode != 0:
+            return 0, f"sssd_unit_inactive(rc={res_unit.returncode})"
+
+    if expected_ipa_users:
+        probes = list(
+            dict.fromkeys(
+                [
+                    expected_ipa_users[0],
+                    expected_ipa_users[len(expected_ipa_users) // 2],
+                    expected_ipa_users[-1],
+                ]
+            )
+        )
+        for uname in probes:
+            try:
+                pwnam_fn(uname)
+                return 1, "ok"
+            except KeyError:
+                continue
+            except Exception:
+                continue
+        return 0, f"ipa_users_unresolvable({','.join(probes)})"
+
+    unmapped = []
+    for uid in non_local_slices:
+        try:
+            pwuid_fn(uid)
+        except KeyError:
+            unmapped.append(uid)
+    if len(unmapped) >= 2:
+        return 0, f"unmapped_active_slices({','.join(str(x) for x in unmapped[:5])})"
+    return 1, "ok"
 
 
 def read_user_slices(cgroup_user_dir: Path = Path(DEFAULT_CGROUP_USER_DIR)) -> Dict[int, Dict[str, Any]]:
@@ -579,6 +700,7 @@ def find_runaway_storage_scans(
     procs: Sequence[Dict[str, Any]],
     admin_uids: Set[int],
     fd_reader: Callable[[int], List[str]] = _read_proc_fd_targets,
+    pwuid_fn: Callable[[int], Any] = pwd.getpwuid,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Return (actionable_hits, observed_risk_scan_count)."""
     by_pid, children = _build_index(procs)
@@ -615,7 +737,7 @@ def find_runaway_storage_scans(
         hits.append({
             "pid": pid,
             "uid": uid,
-            "username": resolve_username(uid),
+            "username": resolve_username(uid, pwuid_fn=pwuid_fn),
             "comm": comm,
             "args": str(rec.get("args") or ""),
             "etimes": etimes,
@@ -888,7 +1010,14 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
 
 def load_state(state_path: Path) -> Dict[str, Any]:
     if not state_path.is_file():
-        return {"schema_version": 1, "kills_total": 0, "orphan_scan_kills_total": 0, "users": {}, "history": []}
+        return {
+            "schema_version": 1,
+            "kills_total": 0,
+            "orphan_scan_kills_total": 0,
+            "sssd_recoveries_total": 0,
+            "users": {},
+            "history": [],
+        }
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -896,6 +1025,7 @@ def load_state(state_path: Path) -> Dict[str, Any]:
         data.setdefault("schema_version", 1)
         data.setdefault("kills_total", 0)
         data.setdefault("orphan_scan_kills_total", 0)
+        data.setdefault("sssd_recoveries_total", 0)
         data.setdefault("users", {})
         data.setdefault("history", [])
         return data
@@ -904,6 +1034,7 @@ def load_state(state_path: Path) -> Dict[str, Any]:
             "schema_version": 1,
             "kills_total": 0,
             "orphan_scan_kills_total": 0,
+            "sssd_recoveries_total": 0,
             "users": {},
             "history": [],
         }
@@ -929,6 +1060,8 @@ def render_prom_metrics(
     user_metrics: Sequence[Dict[str, Any]],
     orphan_scan_kills_total: int = 0,
     active_pool_scans: int = 0,
+    nss_sssd_up: int = 1,
+    sssd_recoveries_total: int = 0,
 ) -> str:
     lines = [
         "# HELP opl_edge_login_guard_timestamp_seconds Unix timestamp of last opl-edge-login-guard run.",
@@ -949,6 +1082,12 @@ def render_prom_metrics(
         "# HELP opl_edge_login_guard_active_pool_scans Current risky root/shared-pool scan processes observed.",
         "# TYPE opl_edge_login_guard_active_pool_scans gauge",
         f"opl_edge_login_guard_active_pool_scans {active_pool_scans}",
+        "# HELP opl_edge_login_guard_nss_sssd_up Whether edge FreeIPA SSSD/NSS resolution is healthy (1=up, 0=down).",
+        "# TYPE opl_edge_login_guard_nss_sssd_up gauge",
+        f"opl_edge_login_guard_nss_sssd_up {int(bool(nss_sssd_up))}",
+        "# HELP opl_edge_login_guard_sssd_recoveries_total Cumulative automatic sssd.service restarts that restored NSS resolution.",
+        "# TYPE opl_edge_login_guard_sssd_recoveries_total counter",
+        f"opl_edge_login_guard_sssd_recoveries_total {int(sssd_recoveries_total)}",
         "# HELP opl_edge_user_slice_anon_bytes Anonymous memory bytes (excludes SFTP file cache) in user-<uid>.slice.",
         "# TYPE opl_edge_user_slice_anon_bytes gauge",
         "# HELP opl_edge_user_slice_memory_psi_full_avg60 Memory PSI full avg60 percent in user-<uid>.slice.",
@@ -971,32 +1110,123 @@ def _format_cmd_summary(recs: Sequence[Dict[str, Any]]) -> str:
     return "；".join(parts) or "未知进程"
 
 
+def _safe_pwnam_uid(name: str, pwnam_fn: Callable[[str], Any]) -> Optional[int]:
+    try:
+        return int(pwnam_fn(name).pw_uid)
+    except (KeyError, AttributeError, ValueError, TypeError):
+        return None
+
+
 def run_once(
     dry_run: bool = False,
     state_dir: Path = Path(DEFAULT_STATE_DIR),
     prom_out: Path = Path(DEFAULT_PROM_OUT),
     cgroup_user_dir: Path = Path(DEFAULT_CGROUP_USER_DIR),
     member_dir_path: Path = Path(DEFAULT_MEMBER_DIR),
+    pools_map_path: Path = Path(DEFAULT_PRIMARY_POOLS_MAP),
+    passwd_path: Path = Path(DEFAULT_LOCAL_PASSWD_PATH),
     runner: RunnerFn = default_runner,
     notify_fn: NotifyFn = default_notify,
     now_ts: Optional[int] = None,
+    pwnam_fn: Callable[[str], Any] = pwd.getpwnam,
+    pwuid_fn: Callable[[int], Any] = pwd.getpwuid,
+    check_sssd_unit: bool = True,
+    procs_override: Optional[Sequence[Dict[str, Any]]] = None,
+    sssd_reprobe_delay_sec: float = 1.0,
 ) -> Dict[str, Any]:
     ts = int(time.time()) if now_ts is None else int(now_ts)
     state_path = state_dir / "state.json"
     state = load_state(state_path)
-    admin_uids = load_admin_uids(member_dir_path)
     slices = read_user_slices(cgroup_user_dir)
-    procs = collect_procs()
+    procs = list(procs_override) if procs_override is not None else collect_procs()
     stuck_sshd = count_stuck_sshd_priv(procs)
 
     users_state: Dict[str, Any] = state.setdefault("users", {})
     history: List[Dict[str, Any]] = state.setdefault("history", [])
     kills_total = int(state.get("kills_total") or 0)
     orphan_scan_kills_total = int(state.get("orphan_scan_kills_total") or 0)
+    sssd_recoveries_total = int(state.get("sssd_recoveries_total") or 0)
+    actions_taken: List[Dict[str, Any]] = []
+
+    # Probe FreeIPA SSSD/NSS health first; restart sssd with cooldown to prevent OOD HTTP 404 & SSH lockout
+    local_users, local_uids = load_local_passwd_users(passwd_path)
+    expected_ipa_users = load_expected_ipa_users(pools_map_path, member_dir_path, local_users=local_users)
+    nss_up, nss_reason = probe_nss_sssd_health(
+        expected_ipa_users,
+        active_slice_uids=list(slices.keys()),
+        local_uids=local_uids,
+        pwnam_fn=pwnam_fn,
+        pwuid_fn=pwuid_fn,
+        runner=runner,
+        check_unit=check_sssd_unit,
+    )
+    if nss_up == 0:
+        last_rec_ts = state.get("last_sssd_recover_ts")
+        if last_rec_ts is None or (ts - int(last_rec_ts)) >= SSSD_RECOVER_COOLDOWN_SEC:
+            sssd_act: Dict[str, Any] = {
+                "ts": ts,
+                "uid": 0,
+                "username": "system",
+                "action": "sssd_restart",
+                "reasons": [nss_reason],
+                "dry_run": dry_run,
+            }
+            actions_taken.append(sssd_act)
+            if not dry_run:
+                rst_res = runner(["systemctl", "restart", "sssd.service"], 15)
+                state["last_sssd_recover_ts"] = ts
+                if sssd_reprobe_delay_sec > 0:
+                    time.sleep(sssd_reprobe_delay_sec)
+                post_up, post_reason = probe_nss_sssd_health(
+                    expected_ipa_users,
+                    active_slice_uids=list(slices.keys()),
+                    local_uids=local_uids,
+                    pwnam_fn=pwnam_fn,
+                    pwuid_fn=pwuid_fn,
+                    runner=runner,
+                    check_unit=check_sssd_unit,
+                )
+                nss_up = post_up
+                sssd_act["restart_rc"] = rst_res.returncode
+                sssd_act["recovered"] = (post_up == 1)
+                if post_up == 1:
+                    sssd_recoveries_total += 1
+                else:
+                    sssd_act["post_reason"] = post_reason
+                history.append(sssd_act)
+                last_sn_ts = state.get("last_sssd_notify_ts")
+                if post_up == 0 or last_sn_ts is None or (ts - int(last_sn_ts)) >= SSSD_NOTIFY_COOLDOWN_SEC:
+                    if post_up == 1:
+                        notify_fn({
+                            "username": SSSD_NOTIFY_USER,
+                            "alertname": "EdgeSssdAutoRecovered",
+                            "severity": "warning",
+                            "bypass_cooldown": False,
+                            "subject": f"[{BRAND_SHORT} 登录节点护栏] SSSD/NSS 域账号解析异常已自动重启恢复",
+                            "body_text": (
+                                f"登录节点 {EDGE_HOST} 检测到 FreeIPA SSSD/NSS 域账号解析异常（原因：{nss_reason}），"
+                                "已自动执行 `systemctl restart sssd.service` 并确认 NSS 账号解析恢复正常（OOD /pun/sys/dashboard 与成员 SSH 登录已解除阻断）。\n\n"
+                                "建议稍后查看 `journalctl -u sssd -n 100` 复核本次 SSSD 失活或离线原因。"
+                            ),
+                        })
+                    else:
+                        notify_fn({
+                            "username": SSSD_NOTIFY_USER,
+                            "alertname": "EdgeSssdRecoveryFailed",
+                            "severity": "critical",
+                            "bypass_cooldown": True,
+                            "subject": f"[{BRAND_SHORT} 登录节点护栏] SSSD/NSS 域账号解析失效且自动重启未恢复",
+                            "body_text": (
+                                f"登录节点 {EDGE_HOST} 检测到 FreeIPA SSSD/NSS 域账号解析失败（触发原因：{nss_reason}；重启后状态：{post_reason}，rc={rst_res.returncode}）。\n"
+                                f"当前 OOD `/pun/sys/dashboard`（`ood-user-map.py`）将返回 HTTP 404 且普通成员 SSH 登录受阻，请立即检查 `{EDGE_HOST}` `sssd.service` 与 `{CONTROL_PLANE_HOSTS_LABEL}` FreeIPA 服务状态。"
+                            ),
+                        })
+                    state["last_sssd_notify_ts"] = ts
+
+    admin_uids = load_admin_uids(member_dir_path, uid_lookup=lambda u: _safe_pwnam_uid(u, pwnam_fn))
 
     # Check orphan / runaway shared-pool recursive scans independently of cgroup slice list
-    scan_hits, active_pool_scans = find_runaway_storage_scans(procs, admin_uids)
-    actions_taken: List[Dict[str, Any]] = []
+    scan_hits, active_pool_scans = find_runaway_storage_scans(procs, admin_uids, pwuid_fn=pwuid_fn)
     for hit in scan_hits:
         rec_info = {
             "ts": ts,
@@ -1048,7 +1278,7 @@ def run_once(
     throttled_count = 0
 
     for uid in sorted(candidate_uids):
-        username = resolve_username(uid)
+        username = resolve_username(uid, pwuid_fn=pwuid_fn)
         sinfo = slices.get(uid, {"anon_bytes": 0, "psi_full_avg60": 0.0})
         anon_bytes = int(sinfo["anon_bytes"])
         psi_avg60 = float(sinfo["psi_full_avg60"])
@@ -1163,6 +1393,7 @@ def run_once(
                     users_state.pop(k, None)
         state["kills_total"] = kills_total
         state["orphan_scan_kills_total"] = orphan_scan_kills_total
+        state["sssd_recoveries_total"] = sssd_recoveries_total
         save_state(state_path, state)
         prom_text = render_prom_metrics(
             ts,
@@ -1172,12 +1403,16 @@ def run_once(
             user_metrics,
             orphan_scan_kills_total=orphan_scan_kills_total,
             active_pool_scans=active_pool_scans,
+            nss_sssd_up=nss_up,
+            sssd_recoveries_total=sssd_recoveries_total,
         )
         atomic_write_text(prom_out, prom_text, mode=0o644)
 
     return {
         "timestamp": ts,
         "dry_run": dry_run,
+        "nss_sssd_up": nss_up,
+        "sssd_recoveries_total": sssd_recoveries_total,
         "stuck_sshd_priv_total": stuck_sshd,
         "throttled_users": throttled_count,
         "kills_total": kills_total,
@@ -1294,7 +1529,117 @@ def run_self_test() -> int:
             507: ("active_pool_scan", "shared_pool_scan", [507]),
         }, hit_pids
 
-    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore, orphan/pool scan guard & prom format verified.")
+        # 8) FreeIPA SSSD/NSS outage auto-recovery + 300s anti-flap cooldown test
+        pmap = tdir / "opl-primary-pools.map"
+        ppwd = tdir / "passwd"
+        cg_dir = tdir / "cgroup_user"
+        prom_f = tdir / "opl_edge_login_guard.prom"
+        st_dir = tdir / "sssd_state"
+        ppwd.write_text("root:x:0:0::/root:/bin/bash\nopsadmin:x:2002:2002::/home/opsadmin:/bin/bash\n", encoding="utf-8")
+        pmap.write_text("# managed\nopsadmin pool1\nmember10 pool2\nmember13 pool1\nmember17 pool1\n", encoding="utf-8")
+        for suid, sanon in ((2010, 20 * MIB), (2013, 512 * MIB)):
+            sdir = cg_dir / f"user-{suid}.slice"
+            sdir.mkdir(parents=True)
+            (sdir / "memory.stat").write_text(f"anon {sanon}\nfile 1024\n", encoding="utf-8")
+            (sdir / "memory.pressure").write_text("full avg10=0.0 avg60=0.0 avg300=0.0\n", encoding="utf-8")
+
+        FakePw = dataclasses.make_dataclass("FakePw", [("pw_name", str), ("pw_uid", int)])
+        ipa_db = {"opsadmin": (2002, True), "member10": (2010, False), "member13": (2013, False), "member17": (2017, False)}
+        sssd_sim = {"up": False, "restarts": 0}
+        notified_events: List[str] = []
+
+        def fake_pwnam(name: str) -> Any:
+            if name == "opsadmin":
+                return FakePw("opsadmin", 2002)
+            if sssd_sim["up"] and name in ipa_db:
+                return FakePw(name, ipa_db[name][0])
+            raise KeyError(name)
+
+        def fake_pwuid(uid: int) -> Any:
+            if uid == 2002:
+                return FakePw("opsadmin", 2002)
+            if sssd_sim["up"]:
+                for un, (uu, _) in ipa_db.items():
+                    if uu == uid:
+                        return FakePw(un, uu)
+            raise KeyError(uid)
+
+        def fake_runner(cmd: List[str], timeout: int) -> CmdResult:
+            if cmd[:3] == ["systemctl", "is-active", "--quiet"]:
+                return CmdResult(0 if sssd_sim["up"] else 3, "", "")
+            if cmd[:3] == ["systemctl", "restart", "sssd.service"]:
+                sssd_sim["restarts"] += 1
+                if sssd_sim["restarts"] != 2:
+                    sssd_sim["up"] = True
+                return CmdResult(0, "", "")
+            return CmdResult(0, "", "")
+
+        sum1 = run_once(
+            dry_run=False,
+            state_dir=st_dir,
+            prom_out=prom_f,
+            cgroup_user_dir=cg_dir,
+            member_dir_path=mdir,
+            pools_map_path=pmap,
+            passwd_path=ppwd,
+            runner=fake_runner,
+            notify_fn=lambda p: (notified_events.append(str(p.get("alertname"))), True)[1],
+            now_ts=5000,
+            pwnam_fn=fake_pwnam,
+            pwuid_fn=fake_pwuid,
+            check_sssd_unit=True,
+            procs_override=[],
+            sssd_reprobe_delay_sec=0.0,
+        )
+        assert sum1["nss_sssd_up"] == 1 and sum1["sssd_recoveries_total"] == 1 and sssd_sim["restarts"] == 1, sum1
+        p1_txt = prom_f.read_text(encoding="utf-8")
+        assert 'opl_edge_user_slice_anon_bytes{user="member10"}' in p1_txt and "uid-2010" not in p1_txt, p1_txt
+        assert "opl_edge_login_guard_nss_sssd_up 1" in p1_txt and "opl_edge_login_guard_sssd_recoveries_total 1" in p1_txt
+        assert notified_events == ["EdgeSssdAutoRecovered"], notified_events
+
+        sssd_sim["up"] = False
+        sum2 = run_once(
+            dry_run=False,
+            state_dir=st_dir,
+            prom_out=prom_f,
+            cgroup_user_dir=cg_dir,
+            member_dir_path=mdir,
+            pools_map_path=pmap,
+            passwd_path=ppwd,
+            runner=fake_runner,
+            notify_fn=lambda p: (notified_events.append(str(p.get("alertname"))), True)[1],
+            now_ts=5060,
+            pwnam_fn=fake_pwnam,
+            pwuid_fn=fake_pwuid,
+            check_sssd_unit=True,
+            procs_override=[],
+            sssd_reprobe_delay_sec=0.0,
+        )
+        assert sum2["nss_sssd_up"] == 0 and sssd_sim["restarts"] == 1, sum2
+        p2_txt = prom_f.read_text(encoding="utf-8")
+        assert "opl_edge_login_guard_nss_sssd_up 0" in p2_txt and 'user="uid-2010"' in p2_txt
+
+        sum3 = run_once(
+            dry_run=False,
+            state_dir=st_dir,
+            prom_out=prom_f,
+            cgroup_user_dir=cg_dir,
+            member_dir_path=mdir,
+            pools_map_path=pmap,
+            passwd_path=ppwd,
+            runner=fake_runner,
+            notify_fn=lambda p: (notified_events.append(str(p.get("alertname"))), True)[1],
+            now_ts=5305,
+            pwnam_fn=fake_pwnam,
+            pwuid_fn=fake_pwuid,
+            check_sssd_unit=True,
+            procs_override=[],
+            sssd_reprobe_delay_sec=0.0,
+        )
+        assert sum3["nss_sssd_up"] == 0 and sssd_sim["restarts"] == 2 and sum3["sssd_recoveries_total"] == 1, sum3
+        assert notified_events[-1] == "EdgeSssdRecoveryFailed", notified_events
+
+    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore, orphan/pool scan guard, SSSD/NSS auto-recovery & prom format verified.")
     return 0
 
 

@@ -1187,6 +1187,21 @@ if __EDGE_CAT__; then
   if [ ! -x /usr/local/bin/apptainer ] || ! grep -q 'OPL_ALLOW_EDGE_APPTAINER' /usr/local/bin/apptainer 2>/dev/null; then
     _eg_err="${_eg_err}edge_apptainer_guard_missing,"
   fi
+  grep -qx 'Restart=on-failure' /etc/systemd/system/sssd.service.d/20-opl-sssd-resilience.conf 2>/dev/null || _eg_err="${_eg_err}edge_sssd_resilience_missing,"
+  systemctl is-active --quiet sssd.service 2>/dev/null || _eg_err="${_eg_err}sssd_inactive,"
+  if [ -r /etc/opl-primary-pools.map ]; then
+    _ipa_samples=$(awk 'NR==FNR {loc[$1]=1; next} $0 !~ /^[[:space:]]*(#|$)/ && !($1 in loc) {u[++n]=$1} END {if (n>0) {print u[1]; if (n>2) print u[int((n+1)/2)]; if (n>1) print u[n]}}' FS=':' /etc/passwd FS=' ' /etc/opl-primary-pools.map 2>/dev/null)
+    if [ -n "$_ipa_samples" ]; then
+      _nss_ok=0
+      for _su in $_ipa_samples; do
+        if getent passwd "$_su" >/dev/null 2>&1; then
+          _nss_ok=1
+          break
+        fi
+      done
+      [ "$_nss_ok" = "1" ] || _eg_err="${_eg_err}sssd_nss_unresolvable,"
+    fi
+  fi
   edge_guard="${_eg_err%,}"
   [ -n "$edge_guard" ] || edge_guard="ok"
 fi
@@ -2772,6 +2787,10 @@ def self_test() -> int:
         "edge-01: catalog_rbac_perm_drift(755:0:0)",
         "edge-01: archive_index_empty(0)",
     ]
+    assert parse_drift_probe_output(
+        "edge-01",
+        "RING=ok EDGE_GUARD=edge_sssd_resilience_missing,sssd_inactive,sssd_nss_unresolvable",
+    ) == ["edge-01: edge_login_guard_drift(edge_sssd_resilience_missing,sssd_inactive,sssd_nss_unresolvable)"]
     assert send_monthly_personal_emails([], "", notify_url="") == (0, 0)
     # Regression: TASKPROLOG typo fix (must use taskprolog variable)
     src_text = Path(__file__).read_text(encoding="utf-8")

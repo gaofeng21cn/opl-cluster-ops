@@ -952,8 +952,10 @@ def evaluate_user_transition(
             return st, "throttle"
         return st, "none"
 
-    # state == "throttled": 降频后继续违规 >= 10 min -> 强杀
-    ref_ts = int(st["throttled_since_ts"] or st["breach_since_ts"] or now_ts)
+    # state == "throttled": 降频后需连续违规 >= 10 min（且距上次降频/kill >= 10 min）才强杀
+    ref_ts = int(st["breach_since_ts"])
+    if st["throttled_since_ts"] is not None:
+        ref_ts = max(ref_ts, int(st["throttled_since_ts"]))
     if st["last_kill_ts"] is not None:
         ref_ts = max(ref_ts, int(st["last_kill_ts"]))
     if (now_ts - ref_ts) >= THROTTLE_TO_KILL_SEC:
@@ -1479,6 +1481,18 @@ def run_self_test() -> int:
         assert act == "none" and st["state"] == "throttled"
         st, act = evaluate_user_transition(1780, 2016, "member15", st, 6 * GIB, 10.0, rv, kp, rs)
         assert act == "kill" and st["kill_count"] == 1
+        # INV-S04-01: 降频态短暂合规（< 1800s）后再违规，必须重新满足 600s 连续违规缓冲
+        st_brief = evaluate_user_transition(1000, 2016, "member15", {}, 6 * GIB, 10.0, rv, kp, rs)[0]
+        st_brief, act_b = evaluate_user_transition(1180, 2016, "member15", st_brief, 6 * GIB, 10.0, rv, kp, rs)
+        assert act_b == "throttle" and st_brief["state"] == "throttled"
+        st_brief, act_b = evaluate_user_transition(1300, 2016, "member15", st_brief, 50 * MIB, 0.0, [], [], [])
+        assert act_b == "none" and st_brief["state"] == "throttled" and st_brief["breach_since_ts"] is None
+        st_brief, act_b = evaluate_user_transition(2000, 2016, "member15", st_brief, 6 * GIB, 10.0, rv, kp, rs)
+        assert act_b == "none" and st_brief["breach_since_ts"] == 2000
+        st_brief, act_b = evaluate_user_transition(2599, 2016, "member15", st_brief, 6 * GIB, 10.0, rv, kp, rs)
+        assert act_b == "none"
+        st_brief, act_b = evaluate_user_transition(2600, 2016, "member15", st_brief, 6 * GIB, 10.0, rv, kp, rs)
+        assert act_b == "kill" and st_brief["kill_count"] == 1
         st, act = evaluate_user_transition(1840, 2016, "member15", st, 50 * MIB, 0.0, [], [], [])
         assert act == "none" and st["clean_since_ts"] == 1840
         st, act = evaluate_user_transition(3640, 2016, "member15", st, 50 * MIB, 0.0, [], [], [])

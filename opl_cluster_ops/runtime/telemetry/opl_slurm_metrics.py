@@ -61,6 +61,8 @@ NON_RESOURCE_HOLD_REASONS = {
     "begintime",
     "jobhelduser",
     "jobheldadmin",
+    "jobrequeuedinheldstate",
+    "requeuedinheldstate",
     "cleaning",
 }
 USER_THROTTLE_HOLD_REASONS = {
@@ -353,7 +355,7 @@ def parse_squeue_jobs(
     now_epoch: Optional[int] = None,
     sinfo_struct: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, int], int]:
-    """Parse `squeue -h -o '%t|%V|%r|%P|%q|%N|%b'` (and legacy 3-col `%t|%V|%r`)."""
+    """Parse `squeue -h -o '%t|%V|%r|%P|%q|%N|%b'` or 8-col format with trailing EligibleTime."""
     now = now_epoch if now_epoch is not None else int(time.time())
     counts = {
         "running": 0,
@@ -379,6 +381,7 @@ def parse_squeue_jobs(
         qos_raw = parts[4] if len(parts) > 4 else ""
         nodelist_s = parts[5] if len(parts) > 5 else ""
         tres_s = parts[6] if len(parts) > 6 else ""
+        eligible_str = parts[7] if len(parts) > 7 else ""
 
         part_id = part_raw.rstrip("*").split(",", 1)[0].strip()
         qos_l = qos_raw.lower()
@@ -426,8 +429,11 @@ def parse_squeue_jobs(
             counts["resource_pending"] += 1
             if part_id and part_id in parts_map:
                 parts_map[part_id]["pendingJobs"] += 1
+            if is_preempt:
+                continue
+            wait_anchor = eligible_str if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", eligible_str) else submit_str
             try:
-                sub_dt = dt.datetime.strptime(submit_str[:19], "%Y-%m-%dT%H:%M:%S")
+                sub_dt = dt.datetime.strptime(wait_anchor[:19], "%Y-%m-%dT%H:%M:%S")
                 sub_epoch = int(sub_dt.timestamp())
                 age = max(0, now - sub_epoch)
                 if age > max_wait:
@@ -726,6 +732,16 @@ def self_test() -> int:
     assert st_full["partitions"]["gpu-a100"]["pendingJobs"] == 1 and st_full["partitions"]["gpu-a100"]["userThrottledJobs"] == 1
     assert st_full["nodes"]["gpu-tier1-01"]["allocGpus"] == 2
 
+    # Regression: job_requeued_in_held_state filtered, EligibleTime preferred over SubmitTime, preemptible excluded from max_wait
+    jc_reg, wait_reg = parse_squeue_jobs(
+        "PD|2026-12-10T00:00:00|job_requeued_in_held_state|cpu|normal||N/A|2026-12-10T00:02:00\n"
+        "PD|2026-12-10T00:00:00|Priority|gpu-a100|normal||gres/gpu:a100:1|2026-12-14T09:30:00\n"
+        "PD|2026-12-10T00:00:00|Resources|cpu|ext_bg||N/A|2026-12-10T00:02:00\n"
+        "PD|2026-12-10T00:00:00|Resources|ext-share|normal||N/A|2026-12-10T00:02:00\n",
+        now_epoch=now,
+    )
+    assert jc_reg["pending"] == 4 and jc_reg["resource_pending"] == 3 and wait_reg == 1800, (jc_reg, wait_reg)
+
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "opl_slurm.prom"
         txt = format_metrics("ctrl-01", p_up, b_up, 1, st_full["stateCounts"], jc, wait_s, now, sinfo_struct=st_full)
@@ -785,7 +801,10 @@ def main() -> int:
             except Exception:
                 dbd_up = 1
         sinfo_txt = run_cmd(["sinfo", "-a", "-h", "-N", "-o", "%N|%P|%T|%C|%G|%m|%E"], timeout=6)
-        squeue_txt = run_cmd(["squeue", "-h", "-o", "%t|%V|%r|%P|%q|%N|%b"], timeout=6)
+        squeue_txt = run_cmd(
+            ["squeue", "-h", "-O", "StateCompact:|,SubmitTime:|,Reason:|,Partition:|,QOS:|,NodeList:|,tres-per-node:|,EligibleTime"],
+            timeout=6,
+        )
         now = int(time.time())
         sinfo_struct = parse_sinfo_structured(sinfo_txt)
         jc, max_w = parse_squeue_jobs(squeue_txt, now_epoch=now, sinfo_struct=sinfo_struct)

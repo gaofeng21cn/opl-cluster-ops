@@ -518,8 +518,8 @@ check_health() {
       elif command -v nvidia-smi >/dev/null 2>&1; then
         nv_out="$(run_timed "${NHC_TIMEOUT}" nvidia-smi --query-gpu=index,ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits 2>&1)" || nv_rc=$?
       fi
-      if [ "${nv_rc}" -ne 0 ] || printf '%s\n' "${nv_out}" | grep -qiE 'Failed to initialize NVML|Driver/library version mismatch|Unable to determine the device handle'; then
-        if printf '%s\n' "${nv_out}" | grep -qiE 'Driver/library version mismatch|Failed to initialize NVML'; then
+      if [ "${nv_rc}" -ne 0 ] || grep -qiE 'Failed to initialize NVML|Driver/library version mismatch|Unable to determine the device handle' <<< "${nv_out}"; then
+        if grep -qiE 'Driver/library version mismatch|Failed to initialize NVML' <<< "${nv_out}"; then
           failures+=("nvml_driver_mismatch")
         elif [ "${nv_rc}" -eq 124 ]; then
           failures+=("nvidia_smi_timeout")
@@ -632,8 +632,8 @@ EOF
     OPL_NHC_SAMPLE_NVIDIA=$'Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112' \
     check_health)" || nvml_rc=$?
   [ "${nvml_rc}" -ne 0 ]
-  printf '%s' "${nvml_out}" | grep -q 'nvml_driver_mismatch'
-  ! printf '%s' "${nvml_out}" | grep -q 'gpu_count:'
+  grep -q 'nvml_driver_mismatch' <<< "${nvml_out}"
+  ! grep -q 'gpu_count:' <<< "${nvml_out}"
 
   # Case 2b: XID monotonic uptime watermark ack prevents infinite re-DRAIN, catches newer XIDs & resets after reboot
   OPL_NHC_SAMPLE_UPTIME=200.0 ack_current_xid_watermark >/dev/null

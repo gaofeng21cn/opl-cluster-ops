@@ -230,7 +230,7 @@ def render_profile_script() -> str:
         tail_aliases = f"{node_aliases},{compat_aliases}"
     else:
         domain_no_proxy = f".{INTERNAL_DNS_DOMAIN},.local,.internal"
-        extra_mirrors = f"{PYPI_TRUSTED_HOST},opl-net-hub"
+        extra_mirrors = f"mirrors.aliyun.com,mirrors.tuna.tsinghua.edu.cn,{PYPI_TRUSTED_HOST},mirrors.ustc.edu.cn,modelscope.cn,goproxy.cn,rsproxy.cn,registry.npmmirror.com,opl-net-hub"
         tail_aliases = node_aliases
     no_proxy = ",".join(
         part for part in (
@@ -246,6 +246,11 @@ export OPL_CLUSTER_PROXY="{HUB_PROXY_URL}"
 export OPL_CLUSTER_NO_PROXY="{no_proxy}"
 export UV_DEFAULT_INDEX="${{UV_DEFAULT_INDEX:-{PYPI_INDEX_URL}}}"
 export PIP_INDEX_URL="${{PIP_INDEX_URL:-{PYPI_INDEX_URL}}}"
+export CONDARC="${{CONDARC:-/etc/conda/.condarc}}"
+export GOPROXY="${{GOPROXY:-https://goproxy.cn,direct}}"
+export RUSTUP_DIST_SERVER="${{RUSTUP_DIST_SERVER:-https://rsproxy.cn}}"
+export RUSTUP_UPDATE_ROOT="${{RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}}"
+export NPM_CONFIG_REGISTRY="${{NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}}"
 
 proxy_on() {{
   export http_proxy="$OPL_CLUSTER_PROXY"
@@ -281,6 +286,85 @@ def render_pip_conf() -> str:
         f"trusted-host = {PYPI_TRUSTED_HOST}\n"
         "timeout = 30\n"
     )
+
+
+def render_condarc() -> str:
+    """生成 /etc/conda/.condarc（Conda/Bioconda 镜像源，默认 TUNA 国内镜像）。"""
+    return (
+        f"# Managed by {_REPO_BANNER} unified Conda mirror baseline (2027-01-01)\n"
+        "show_channel_urls: true\n"
+        "default_channels:\n"
+        "  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main\n"
+        "  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r\n"
+        "  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/msys2\n"
+        "custom_channels:\n"
+        "  conda-forge: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud\n"
+        "  bioconda: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud\n"
+        "  pytorch: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud\n"
+        "  nvidia: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud\n"
+    )
+
+
+def render_rprofile_site() -> str:
+    """生成 /etc/R/Rprofile.site（条件设置 CRAN 与 Bioconductor 镜像，不覆盖 p3m.dev 等已配二进制源）。"""
+    return (
+        f"# Managed by {_REPO_BANNER} unified R mirror baseline (2027-01-01)\n"
+        "local({\n"
+        "  r <- getOption(\"repos\")\n"
+        "  if (is.null(r) || is.na(r[\"CRAN\"]) || r[\"CRAN\"] == \"@CRAN@\" || !nzchar(r[\"CRAN\"])) {\n"
+        "    if (is.null(r)) r <- c()\n"
+        "    r[\"CRAN\"] <- \"https://mirrors.tuna.tsinghua.edu.cn/CRAN/\"\n"
+        "    options(repos = r)\n"
+        "  }\n"
+        "  if (is.null(getOption(\"BioC_mirror\"))) {\n"
+        "    options(BioC_mirror = \"https://mirrors.tuna.tsinghua.edu.cn/bioconductor\")\n"
+        "  }\n"
+        "})\n"
+    )
+
+
+def render_registries_conf() -> str:
+    """生成 /etc/containers/registries.conf（v2 TOML，供 Apptainer/Podman 透明加速 OCI 拉取）。"""
+    return (
+        f"# Managed by {_REPO_BANNER} unified OCI mirror baseline (2027-01-01)\n"
+        'unqualified-search-registries = ["docker.io"]\n\n'
+        "[[registry]]\n"
+        'prefix = "docker.io"\n'
+        'location = "docker.io"\n\n'
+        "[[registry.mirror]]\n"
+        f'location = "{LOCAL_OCI_MIRROR_ADDR}"\n'
+        "insecure = true\n\n"
+        "[[registry]]\n"
+        'prefix = "ghcr.io"\n'
+        'location = "ghcr.io"\n\n'
+        "[[registry.mirror]]\n"
+        'location = "ghcr.nju.edu.cn"\n\n'
+        "[[registry]]\n"
+        'prefix = "nvcr.io"\n'
+        'location = "nvcr.io"\n\n'
+        "[[registry.mirror]]\n"
+        'location = "nvcr.nju.edu.cn"\n\n'
+        "[[registry]]\n"
+        'prefix = "quay.io"\n'
+        'location = "quay.io"\n\n'
+        "[[registry.mirror]]\n"
+        'location = "quay.nju.edu.cn"\n\n'
+        "[[registry]]\n"
+        'prefix = "gcr.io"\n'
+        'location = "gcr.io"\n\n'
+        "[[registry.mirror]]\n"
+        'location = "gcr.nju.edu.cn"\n'
+    )
+
+
+def clean_ubuntu_apt_security_sources(raw_text: str) -> Optional[str]:
+    """将 Ubuntu 24.04 ubuntu.sources 中仍指海外 security.ubuntu.com 的条目对齐至同文件国内主镜像。"""
+    if not raw_text or "http://security.ubuntu.com/ubuntu/" not in raw_text:
+        return None
+    m = re.search(r"(?m)^URIs:\s*(https?://mirrors\.[^\s/]+/ubuntu)/?\s*$", raw_text)
+    target_uri = m.group(1) if m else "https://mirrors.tuna.tsinghua.edu.cn/ubuntu"
+    updated = raw_text.replace("http://security.ubuntu.com/ubuntu/", target_uri)
+    return updated if updated != raw_text else None
 
 
 def render_resolv_conf() -> str:
@@ -495,6 +579,14 @@ echo "__MARKER_PROFILE__"
 cat /etc/profile.d/opl-cluster-net.sh 2>/dev/null || true
 echo "__MARKER_PIP__"
 cat /etc/pip.conf 2>/dev/null || true
+echo "__MARKER_CONDARC__"
+cat /etc/conda/.condarc 2>/dev/null || true
+echo "__MARKER_RPROFILE__"
+cat /etc/R/Rprofile.site 2>/dev/null || true
+echo "__MARKER_REGISTRIES__"
+cat /etc/containers/registries.conf 2>/dev/null || true
+echo "__MARKER_UBUNTU_SOURCES__"
+cat /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
 echo "__MARKER_RESOLV__"
 cat /etc/resolv.conf 2>/dev/null || true
 echo "__MARKER_RESOLVED_DROPIN__"
@@ -542,6 +634,10 @@ def inspect_remote_state(node: Dict[str, Any]) -> Dict[str, Any]:
         "daemon_json": sections.get("__MARKER_DAEMON__", ""),
         "profile": sections.get("__MARKER_PROFILE__", ""),
         "pip_conf": sections.get("__MARKER_PIP__", ""),
+        "condarc": sections.get("__MARKER_CONDARC__", ""),
+        "rprofile_site": sections.get("__MARKER_RPROFILE__", ""),
+        "registries_conf": sections.get("__MARKER_REGISTRIES__", ""),
+        "ubuntu_sources": sections.get("__MARKER_UBUNTU_SOURCES__", ""),
         "resolv_conf": sections.get("__MARKER_RESOLV__", ""),
         "resolved_dropin": sections.get("__MARKER_RESOLVED_DROPIN__", ""),
         "docker_dropin": sections.get("__MARKER_DOCKER_DROPIN__", ""),
@@ -632,6 +728,57 @@ def sync_node(node: Dict[str, Any], apply: bool) -> str:
                 "backup_once /etc/pip.conf",
                 f"printf '%s' {shlex.quote(b64(want_pip))} | base64 -d > /etc/pip.conf",
                 "chmod 0644 /etc/pip.conf",
+            ]
+        )
+
+    # 4b. /etc/conda/.condarc
+    want_condarc = render_condarc()
+    if state["condarc"] != want_condarc:
+        actions.append("condarc")
+        cmds.extend(
+            [
+                "mkdir -p /etc/conda",
+                "backup_once /etc/conda/.condarc",
+                f"printf '%s' {shlex.quote(b64(want_condarc))} | base64 -d > /etc/conda/.condarc",
+                "chmod 0644 /etc/conda/.condarc",
+            ]
+        )
+
+    # 4c. /etc/R/Rprofile.site
+    want_rprofile = render_rprofile_site()
+    if state["rprofile_site"] != want_rprofile:
+        actions.append("rprofile_site")
+        cmds.extend(
+            [
+                "mkdir -p /etc/R",
+                "backup_once /etc/R/Rprofile.site",
+                f"printf '%s' {shlex.quote(b64(want_rprofile))} | base64 -d > /etc/R/Rprofile.site",
+                "chmod 0644 /etc/R/Rprofile.site",
+            ]
+        )
+
+    # 4d. /etc/containers/registries.conf (Apptainer/Podman OCI mirror)
+    want_reg = render_registries_conf()
+    if state["registries_conf"] != want_reg:
+        actions.append("registries_conf")
+        cmds.extend(
+            [
+                "mkdir -p /etc/containers",
+                "backup_once /etc/containers/registries.conf",
+                f"printf '%s' {shlex.quote(b64(want_reg))} | base64 -d > /etc/containers/registries.conf",
+                "chmod 0644 /etc/containers/registries.conf",
+            ]
+        )
+
+    # 4e. Ubuntu 24.04 ubuntu.sources security mirror alignment
+    cleaned_ubuntu_src = clean_ubuntu_apt_security_sources(state["ubuntu_sources"])
+    if cleaned_ubuntu_src is not None:
+        actions.append("apt_security_mirror")
+        cmds.extend(
+            [
+                "backup_once /etc/apt/sources.list.d/ubuntu.sources",
+                f"printf '%s' {shlex.quote(b64(cleaned_ubuntu_src))} | base64 -d > /etc/apt/sources.list.d/ubuntu.sources",
+                "chmod 0644 /etc/apt/sources.list.d/ubuntu.sources",
             ]
         )
 
@@ -754,6 +901,10 @@ set +e
 dns=$(grep -E '^nameserver ' /etc/resolv.conf 2>/dev/null | awk '{{print $2}}' | tr '\n' ',' | sed 's/,$//')
 prof=$([ -f /etc/profile.d/opl-cluster-net.sh ] && echo 1 || echo 0)
 pip=$(grep -q 'pypi.tuna.tsinghua.edu.cn' /etc/pip.conf 2>/dev/null && echo 1 || echo 0)
+conda=$([ -f /etc/conda/.condarc ] && echo 1 || echo 0)
+rprof=$([ -f /etc/R/Rprofile.site ] && echo 1 || echo 0)
+reg=$([ -f /etc/containers/registries.conf ] && echo 1 || echo 0)
+apt_sec=$(grep -qs 'security.ubuntu.com' /etc/apt/sources.list.d/ubuntu.sources && echo 0 || echo 1)
 hosts=$(grep -qE 'OPL-OPL_CLUSTER-(NET-HUB|CLUSTER)-START' /etc/hosts 2>/dev/null && grep -q 'opl-net-hub' /etc/hosts 2>/dev/null && echo 1 || echo 0)
 gh=$(curl -sSI -o /dev/null --max-time 12 -x {HUB_PROXY_URL} -w '%{{http_code}}' https://github.com/ 2>/dev/null)
 [ -n "$gh" ] && [ "$gh" != "000" ] || gh=$(curl -sS -o /dev/null --max-time 12 -x {HUB_PROXY_URL} -w '%{{http_code}}' https://api.github.com/zen 2>/dev/null || echo 000)
@@ -773,7 +924,7 @@ elif [ -f /etc/systemd/system/docker.service.d/90-opl-proxy.conf ]; then
 else
   dpx=-
 fi
-echo "dns=$dns hosts=$hosts prof=$prof pip=$pip cc=$cc rmem=$rmem dpx=$dpx gh=$gh hf=$hf dk=$dk ali=$ali"
+echo "dns=$dns hosts=$hosts prof=$prof pip=$pip conda=$conda rprof=$rprof reg=$reg apt_sec=$apt_sec cc=$cc rmem=$rmem dpx=$dpx gh=$gh hf=$hf dk=$dk ali=$ali"
 """
     try:
         out = ssh_run(target, v_sh, timeout=25)
@@ -861,6 +1012,20 @@ def self_test() -> None:
     assert HUB_PROXY_URL in prof and "all_proxy" not in prof.lower()
     assert "example.test" in prof and "cpu-node-01" in prof and "edge-01" in prof
     assert "UV_DEFAULT_INDEX" in prof and "PIP_INDEX_URL" in prof
+    assert "CONDARC" in prof and "GOPROXY" in prof and "RUSTUP_DIST_SERVER" in prof and "NPM_CONFIG_REGISTRY" in prof
+    assert "goproxy.cn" in prof and "rsproxy.cn" in prof and "registry.npmmirror.com" in prof
+    crc = render_condarc()
+    assert "conda-forge: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud" in crc and "bioconda:" in crc
+    rpf = render_rprofile_site()
+    assert "@CRAN@" in rpf and "BioC_mirror" in rpf and "p3m.dev" not in rpf
+    regc = render_registries_conf()
+    assert LOCAL_OCI_MIRROR_ADDR in regc and "ghcr.nju.edu.cn" in regc and "nvcr.nju.edu.cn" in regc
+    assert "quay.nju.edu.cn" in regc and "gcr.nju.edu.cn" in regc and "insecure = true" in regc
+    ub_in = "Types: deb\nURIs: https://mirrors.ustc.edu.cn/ubuntu\n\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu/\n"
+    ub_out = clean_ubuntu_apt_security_sources(ub_in)
+    assert ub_out is not None and "security.ubuntu.com" not in ub_out and ub_out.count("https://mirrors.ustc.edu.cn/ubuntu") == 2
+    assert clean_ubuntu_apt_security_sources(ub_out) is None
+    assert clean_ubuntu_apt_security_sources("") is None
     dropin = render_docker_proxy_dropin()
     assert "example.test" in dropin
     sys_32m = render_net_sysctl(use_bbr=True, high_speed=True)

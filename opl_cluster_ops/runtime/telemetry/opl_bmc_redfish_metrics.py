@@ -431,6 +431,14 @@ def redfish_get(ip: str, path: str, auth_header: Optional[str], ctx: ssl.SSLCont
         return e.code, None
 
 
+def should_try_next_auth(statuses: List[int], had_network_error: bool) -> bool:
+    """Only retry subsequent credential candidates on explicit HTTP 401/403 auth rejection.
+    Never fall back to root/ADMIN/admin on timeouts or transient network errors (prevents iDRAC lockout)."""
+    if had_network_error:
+        return False
+    return any(code in (401, 403) for code in statuses)
+
+
 def probe_one_bmc(
     uname: str,
     ip: str,
@@ -482,9 +490,12 @@ def probe_one_bmc(
         auth_candidates.append(f"Basic {tok}")
 
     for auth in auth_candidates:
+        col_statuses: List[int] = []
+        had_net_err = False
         try:
             for col_path in ("/redfish/v1/Systems", "/redfish/v1/Chassis"):
                 st_col, col_data = redfish_get(ip, col_path, auth, ctx, timeout=5.0)
+                col_statuses.append(st_col)
                 if st_col != 200 or not isinstance(col_data, dict):
                     continue
                 for member in col_data.get("Members", [])[:4]:
@@ -494,6 +505,7 @@ def probe_one_bmc(
                     if m_uri == "/redfish/v1/Systems/System.Embedded.1":
                         has_dell_embedded_sys = True
                     st_m, m_data = redfish_get(ip, m_uri, auth, ctx, timeout=5.0)
+                    col_statuses.append(st_m)
                     if st_m == 200 and isinstance(m_data, dict):
                         if col_path == "/redfish/v1/Chassis" and primary_chassis_uri is None:
                             primary_chassis_uri = str(m_uri).rstrip("/")
@@ -512,7 +524,9 @@ def probe_one_bmc(
                 working_auth = auth
                 break
         except Exception:
-            continue
+            had_net_err = True
+        if not should_try_next_auth(col_statuses, had_net_err):
+            break
 
     power_stats: PowerStats = empty_pwr
     thermal_stats: ThermalStats = empty_thm
@@ -819,7 +833,12 @@ def run_self_test() -> int:
         assert cleanup_standby_prom(out) is True
         assert not out.exists()
         assert cleanup_standby_prom(out) is False
-    print("PASS opl-bmc-redfish-metrics self-test: multi-enclosure OOB, Redfish Power/Thermal/RAID, flock, fsync, and standby cleanup verified.")
+    assert should_try_next_auth([401], False) is True
+    assert should_try_next_auth([403], False) is True
+    assert should_try_next_auth([500], False) is False
+    assert should_try_next_auth([401], True) is False
+    assert should_try_next_auth([], True) is False
+    print("PASS opl-bmc-redfish-metrics self-test: multi-enclosure OOB, Redfish Power/Thermal/RAID, auth-retry guard, flock, fsync, and standby cleanup verified.")
     return 0
 
 

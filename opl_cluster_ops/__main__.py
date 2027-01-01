@@ -69,12 +69,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, allow_exec: bool = False) -> int:
     raw_list: List[str] = list(sys.argv[1:] if argv is None else argv)
     if raw_list and raw_list[0] == "serve":
-        return cmd_serve(raw_list[1:])
+        return cmd_serve(raw_list[1:], use_exec=allow_exec)
     if raw_list and raw_list[0] == "run":
-        return cmd_run(raw_list[1:])
+        return cmd_run(raw_list[1:], use_exec=allow_exec)
 
     parser = build_parser()
     args = parser.parse_args(raw_list)
@@ -106,4 +106,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(allow_exec=True))

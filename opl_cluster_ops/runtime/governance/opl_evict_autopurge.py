@@ -652,15 +652,42 @@ def evaluate_dell_evict(spec: DellEvictSpec, runner, apply: bool, log: Logger) -
         return "stamped_purged"
 
     if not sstats["is_dir"] and sstats["purging_exists"]:
+        if spec.symlink_target and not sstats["is_link"]:
+            if sstats["exists"]:
+                log.info(f"[{spec.name}] HOLD unexpected non-symlink path at {spec.src_path} while {spec.purging_path} exists")
+                return "symlink_broken"
+            if not apply:
+                log.info(f"[{spec.name}] DRY-RUN missing symlink {spec.src_path} while {spec.purging_path} exists; repair required before purge")
+                return "symlink_broken"
+            repair_cmd = "\n".join([
+                "set -euo pipefail",
+                f"[ ! -e {shlex.quote(spec.src_path)} ] && [ ! -L {shlex.quote(spec.src_path)} ] && [ -d {shlex.quote(spec.purging_path)} ]",
+                f"ln -s {shlex.quote(spec.symlink_target)} {shlex.quote(spec.src_path)}",
+            ])
+            rrc, _, rerr = runner.run(spec.src_host, repair_cmd, timeout=30)
+            if rrc != 0:
+                log.info(f"[{spec.name}] HOLD failed restoring missing symlink {spec.src_path}: {rerr}")
+                return "symlink_broken"
+            if spec.edge_check_path:
+                edge_chk = _build_edge_symlink_check_cmd(spec.edge_check_path, probe_user=probe_user)
+                erc, _, eerr = runner.run(EDGE_HOST, edge_chk, timeout=25)
+                if erc != 0:
+                    rb_cmd = f"rm -f {shlex.quote(spec.src_path)} && mv {shlex.quote(spec.purging_path)} {shlex.quote(spec.src_path)}"
+                    runner.run(spec.src_host, rb_cmd, timeout=30)
+                    log.info(f"[{spec.name}] HOLD edge symlink unreachable after repair on {spec.edge_check_path}: {eerr}")
+                    return "symlink_broken"
         if not apply:
             log.info(f"[{spec.name}] DRY-RUN purging already in progress ({spec.purging_path})")
             return "purging_async"
-        resume_cmd = "\n".join([
-            "set -euo pipefail",
+        resume_lines = ["set -euo pipefail"]
+        if spec.symlink_target:
+            resume_lines.append(f"[ -L {shlex.quote(spec.src_path)} ]")
+        resume_lines.extend([
             f"if ! systemctl is-active --quiet {shlex.quote(spec.purge_unit)} 2>/dev/null && [ -e {shlex.quote(spec.purging_path)} ]; then",
             f"  systemd-run --unit={shlex.quote(spec.purge_unit.removesuffix('.service'))} -- nice -n 19 ionice -c3 rm -rf {shlex.quote(spec.purging_path)}",
             "fi",
         ])
+        resume_cmd = "\n".join(resume_lines)
         runner.run(spec.src_host, resume_cmd, timeout=30)
         log.info(f"[{spec.name}] PURGING async resumed on {spec.src_host}")
         return "purging_async"
@@ -684,7 +711,10 @@ def evaluate_dell_evict(spec: DellEvictSpec, runner, apply: bool, log: Logger) -
         f"mv {shlex.quote(spec.src_path)} {shlex.quote(spec.purging_path)}",
     ]
     if spec.symlink_target:
-        swap_lines.append(f"ln -s {shlex.quote(spec.symlink_target)} {shlex.quote(spec.src_path)}")
+        swap_lines.append(
+            f"ln -s {shlex.quote(spec.symlink_target)} {shlex.quote(spec.src_path)} "
+            f"|| {{ mv {shlex.quote(spec.purging_path)} {shlex.quote(spec.src_path)}; exit 1; }}"
+        )
     rc, _, err = runner.run(spec.src_host, "\n".join(swap_lines), timeout=30)
     if rc != 0:
         raise RuntimeError(f"Failed atomic mv/symlink on {spec.src_host}: {err}")
@@ -1056,6 +1086,37 @@ def _run_self_test_body(tempfile) -> int:
     assert r_stamp["cache_reclaim_demo"] == "stamped_purged", r_stamp
     assert r_stamp["work1_to_archive_alpha"] == "stamped_purged", r_stamp
     assert r_stamp["work2_to_archive_beta"] == "stamped_purged", r_stamp
+
+    # INV-S04-03: symlink_target missing on re-entry must repair symlink (or hold), never rm -rf blindly
+    sym_spec = next(ds for ds in DELL_EVICT_SPECS if ds.symlink_target)
+    class BrokenLinkRunner:
+        def __init__(self, edge_ok: bool):
+            self.edge_ok = edge_ok
+            self.calls = []
+        def run(self, host: str, script: str, timeout: int = 120):
+            self.calls.append((host, script))
+            if "DONE=${done_ok}" in script:
+                return 0, "DONE=1 PURGED=0 SVC=inactive BUSY=0 WRAP=755:0:0", ""
+            if "PUNIT=${punit} FDS=${fds}" in script:
+                meta = json.dumps({"exists": False, "is_link": False, "is_dir": False, "purging_exists": True, "mode": 0, "uid": 0, "gid": 0, "reg_files": 0, "reg_bytes": 0})
+                return 0, f"PUNIT=inactive FDS=0\nMETA_JSON={meta}", ""
+            if "META_JSON=" in script:
+                meta = json.dumps({"exists": True, "is_link": False, "is_dir": True, "purging_exists": False, "mode": 493, "uid": 0, "gid": 0, "reg_files": 12, "reg_bytes": 4096})
+                return 0, f"META_JSON={meta}", ""
+            if host == EDGE_HOST and "for _try in 1 2 3 4 5;" in script:
+                return (0, "", "") if self.edge_ok else (1, "", "edge_unreachable")
+            return 0, "", ""
+    bl_dry = BrokenLinkRunner(edge_ok=True)
+    assert evaluate_dell_evict(sym_spec, bl_dry, apply=False, log=log) == "symlink_broken"
+    assert not any("rm -rf" in sc for _, sc in bl_dry.calls)
+    bl_fail = BrokenLinkRunner(edge_ok=False)
+    assert evaluate_dell_evict(sym_spec, bl_fail, apply=True, log=log) == "symlink_broken"
+    assert not any("rm -rf" in sc for _, sc in bl_fail.calls)
+    assert any("mv " in sc for _, sc in bl_fail.calls)
+    bl_fix = BrokenLinkRunner(edge_ok=True)
+    assert evaluate_dell_evict(sym_spec, bl_fix, apply=True, log=log) == "purging_async"
+    assert any("ln -s " in sc for _, sc in bl_fix.calls)
+    assert any("[ -L " in sc and "rm -rf" in sc for _, sc in bl_fix.calls)
 
     print("PASS opl-evict-autopurge self-test: 4-gate seals, boundary guard, top-level marker exclusion, held-open/privacy/warm guards & readonly stamp verified.")
     return 0

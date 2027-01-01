@@ -261,6 +261,29 @@ class TestCoreAndSmR4(unittest.TestCase):
             self.assertEqual(after["epoch"], sealed_epoch)
             self.assertEqual(after["receipt_sha256"], sealed_receipt)
 
+    def test_inv_s04_02_rejects_expired_or_blank_owner_lease_ops(self) -> None:
+        """INV-S04-02: renew_lease and non-terminal transition reject expired leases and blank worker_id."""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "sm.sqlite"
+            store = MonotonicStateStore(
+                db,
+                allowed_transitions={"open": {"active", "closed"}, "active": {"closed"}, "closed": set()},
+                terminal_states={"closed"},
+            )
+            r1 = store.create_or_claim("lease-1", "open", worker_id="worker-1", lease_ttl_sec=10.0, now_ts=100.0)
+            with self.assertRaises(LeaseConflictError):
+                store.renew_lease("lease-1", worker_id="", expected_epoch=r1["epoch"], now_ts=105.0)
+            with self.assertRaises(LeaseConflictError):
+                store.renew_lease("lease-1", worker_id="worker-1", expected_epoch=r1["epoch"], now_ts=110.0)
+            with self.assertRaises(LeaseConflictError):
+                store.transition("lease-1", "active", expected_epoch=r1["epoch"], worker_id="", now_ts=105.0)
+            with self.assertRaises(LeaseConflictError):
+                store.transition("lease-1", "active", expected_epoch=r1["epoch"], worker_id="worker-1", now_ts=110.0)
+            with self.assertRaises(StateTransitionError):
+                store.transition("lease-1", "active", expected_epoch=r1["epoch"], seal_terminal=True, now_ts=115.0)
+            sealed = store.transition("lease-1", "closed", expected_epoch=r1["epoch"], seal_terminal=True, now_ts=115.0)
+            self.assertEqual(sealed["state"], "closed")
+
 
 if __name__ == "__main__":
     unittest.main()

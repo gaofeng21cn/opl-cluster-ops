@@ -73,7 +73,14 @@ class AlertBridgeRouter:
             existing = self._store.get(fp)
             if status == "resolved":
                 if existing and existing["state"] != "resolved":
-                    self._store.transition(fp, "resolved", expected_epoch=existing["epoch"], now_ts=now)
+                    self._store.transition(
+                        fp,
+                        "resolved",
+                        expected_epoch=existing["epoch"],
+                        worker_id="alert-bridge",
+                        seal_terminal=True,
+                        now_ts=now,
+                    )
                 notice_file = self._notices_dir / f"{fp}.json"
                 if not dry_run and notice_file.is_file():
                     notice_file.unlink()

@@ -300,6 +300,8 @@ class MonotonicStateStore:
         lease_ttl_sec: float = 60.0,
         now_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
+        if not worker_id:
+            raise LeaseConflictError(f"Non-empty worker_id is required to renew lease on {entity_id!r}")
         now = float(time.time() if now_ts is None else now_ts)
         exp = now + max(1.0, float(lease_ttl_sec))
         with self._thread_lock:
@@ -307,7 +309,7 @@ class MonotonicStateStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 row = conn.execute(
-                    "SELECT state, epoch, lease_owner FROM state_records WHERE entity_id = ?;",
+                    "SELECT state, epoch, lease_owner, lease_expires_at FROM state_records WHERE entity_id = ?;",
                     (entity_id,),
                 ).fetchone()
                 if row is None:
@@ -321,6 +323,12 @@ class MonotonicStateStore:
                     raise LeaseConflictError(
                         f"Lease renewal CAS mismatch on {entity_id!r}: expected (owner={worker_id!r}, epoch={expected_epoch}), "
                         f"actual (owner={row['lease_owner']!r}, epoch={row['epoch']})"
+                    )
+                if float(row["lease_expires_at"]) <= now:
+                    conn.execute("ROLLBACK;")
+                    raise LeaseConflictError(
+                        f"Lease expired on {entity_id!r}: owner={worker_id!r}, "
+                        f"lease_expires_at={float(row['lease_expires_at']):.3f}, now={now:.3f}"
                     )
                 conn.execute(
                     "UPDATE state_records SET lease_expires_at = ?, updated_at = ? WHERE entity_id = ?;",
@@ -344,6 +352,7 @@ class MonotonicStateStore:
         *,
         expected_epoch: int,
         worker_id: str = "",
+        seal_terminal: bool = False,
         watermark: Optional[str] = None,
         readback_path: Optional[Union[str, Path]] = None,
         expected_sha256: Optional[str] = None,
@@ -373,7 +382,7 @@ class MonotonicStateStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 row = conn.execute(
-                    "SELECT state, epoch, lease_owner, watermark, receipt_sha256, payload_json "
+                    "SELECT state, epoch, lease_owner, lease_expires_at, watermark, receipt_sha256, payload_json "
                     "FROM state_records WHERE entity_id = ?;",
                     (entity_id,),
                 ).fetchone()
@@ -392,11 +401,24 @@ class MonotonicStateStore:
                     raise StateTransitionError(
                         f"Stale epoch on {entity_id!r}: expected {expected_epoch}, actual {cur_epoch}"
                     )
-                if worker_id and row["lease_owner"] and row["lease_owner"] != worker_id:
-                    conn.execute("ROLLBACK;")
-                    raise LeaseConflictError(
-                        f"Worker {worker_id!r} does not hold lease on {entity_id!r} (held by {row['lease_owner']!r})"
-                    )
+                if seal_terminal:
+                    if target_state not in self._terminals:
+                        conn.execute("ROLLBACK;")
+                        raise StateTransitionError(
+                            f"seal_terminal=True requires a terminal target state, got {target_state!r}"
+                        )
+                elif row["lease_owner"]:
+                    if not worker_id or row["lease_owner"] != worker_id:
+                        conn.execute("ROLLBACK;")
+                        raise LeaseConflictError(
+                            f"Worker {worker_id!r} does not hold lease on {entity_id!r} (held by {row['lease_owner']!r})"
+                        )
+                    if float(row["lease_expires_at"]) <= now:
+                        conn.execute("ROLLBACK;")
+                        raise LeaseConflictError(
+                            f"Lease expired on {entity_id!r}: owner={worker_id!r}, "
+                            f"lease_expires_at={float(row['lease_expires_at']):.3f}, now={now:.3f}"
+                        )
                 allowed_next = self._allowed.get(cur_state, set())
                 if target_state != cur_state and target_state not in allowed_next:
                     conn.execute("ROLLBACK;")

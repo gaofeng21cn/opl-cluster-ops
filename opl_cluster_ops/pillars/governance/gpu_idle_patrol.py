@@ -46,7 +46,14 @@ class GpuIdlePatrolEngine:
             existing = self._store.get(lease_id)
             if ended:
                 if existing and existing["state"] != "released":
-                    rec = self._store.transition(lease_id, "released", expected_epoch=existing["epoch"], now_ts=now_ts)
+                    rec = self._store.transition(
+                        lease_id,
+                        "released",
+                        expected_epoch=existing["epoch"],
+                        worker_id="gpu-idle-patrol",
+                        seal_terminal=True,
+                        now_ts=now_ts,
+                    )
                     actions.append({"leaseId": lease_id, "userId": user_id, "nodeId": node_id, "action": "seal_released", "state": rec["state"]})
                 continue
 

@@ -36,6 +36,7 @@ import hashlib
 import hmac
 import html
 import http.server
+import ipaddress
 import json
 import os
 import queue
@@ -1833,6 +1834,30 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(clen).decode("utf-8", errors="replace")
         return json.loads(raw)
 
+    def _is_loopback_client(self) -> bool:
+        try:
+            raw_ip = str(self.client_address[0])
+            addr = ipaddress.ip_address(raw_ip)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            return addr.is_loopback
+        except (IndexError, ValueError):
+            return False
+
+    def _check_endpoint_auth(self) -> bool:
+        expected_token = os.environ.get("ALERT_BRIDGE_AUTH_TOKEN", "").strip()
+        if expected_token:
+            auth_hdr = str(self.headers.get("Authorization") or "")
+            scheme, _, provided = auth_hdr.partition(" ")
+            if scheme.lower() != "bearer" or not provided or not hmac.compare_digest(provided.strip(), expected_token):
+                self.send_json(401, {"error": "unauthorized"})
+                return False
+            return True
+        if self._is_loopback_client():
+            return True
+        self.send_json(403, {"error": "auth_token_required_for_non_loopback"})
+        return False
+
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
@@ -1857,6 +1882,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             })
             return
         if path == "/recent":
+            if not self._check_endpoint_auth():
+                return
             self.send_json(200, {"events": read_recent_events(50)})
             return
         self.send_json(404, {"error": "not_found"})
@@ -1864,6 +1891,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         global _LAST_WD_FORWARD
         path = urllib.parse.urlparse(self.path).path
+        if not self._check_endpoint_auth():
+            return
         try:
             payload = self.read_json_body()
         except Exception as exc:
@@ -2331,7 +2360,27 @@ def self_test() -> int:
             _opl_cfg.clear_config_cache()
         reload_runtime_config()
     DATA_DIR = orig_dir
-    print("PASS alert-bridge self-test: Feishu HMAC, zh card, TC3 signing, dual-provider fallback, cooldown/escalation, CC dedup, policy rules, active notices & RFC3164 verified.")
+    # 7. INV-S04-04 端点鉴权与默认回环绑定校验
+    def _probe_auth(ip: str, auth_header: str, token: str) -> Tuple[bool, List[Tuple[int, Any]]]:
+        handler = object.__new__(BridgeHandler)
+        handler.client_address = (ip, 54321)
+        handler.headers = {"Authorization": auth_header} if auth_header else {}
+        captured: List[Tuple[int, Any]] = []
+        handler.send_json = lambda code, obj: captured.append((code, obj))  # type: ignore[method-assign]
+        with mock.patch.dict(os.environ, {"ALERT_BRIDGE_AUTH_TOKEN": token}, clear=False):
+            return handler._check_endpoint_auth(), captured
+
+    assert _probe_auth("127.0.0.1", "", "") == (True, [])
+    assert _probe_auth("::ffff:127.0.0.1", "", "") == (True, [])
+    ok_lan, cap_lan = _probe_auth("198.51.100.10", "", "")
+    assert not ok_lan and cap_lan[0][0] == 403
+    ok_bad, cap_bad = _probe_auth("127.0.0.1", "Bearer wrong", "secret-tok")
+    assert not ok_bad and cap_bad[0][0] == 401
+    ok_miss, cap_miss = _probe_auth("198.51.100.10", "", "secret-tok")
+    assert not ok_miss and cap_miss[0][0] == 401
+    assert _probe_auth("198.51.100.10", "Bearer secret-tok", "secret-tok") == (True, [])
+
+    print("PASS alert-bridge self-test: Feishu HMAC, zh card, TC3 signing, dual-provider fallback, cooldown/escalation, CC dedup, policy rules, active notices, auth guard & RFC3164 verified.")
     return 0
 
 
@@ -2339,7 +2388,7 @@ def main() -> int:
     reload_runtime_config()
     parser = argparse.ArgumentParser(description="OPL Alert Bridge & Syslog->VictoriaLogs")
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--http-host", default=os.environ.get("ALERT_BRIDGE_HOST", "0.0.0.0"))
+    parser.add_argument("--http-host", default=os.environ.get("ALERT_BRIDGE_HOST", "127.0.0.1"))
     parser.add_argument("--http-port", type=int, default=int(os.environ.get("ALERT_BRIDGE_PORT", "8095")))
     parser.add_argument("--syslog-host", default=os.environ.get("SYSLOG_LISTEN_HOST", "0.0.0.0"))
     parser.add_argument("--syslog-port", type=int, default=int(os.environ.get("SYSLOG_LISTEN_PORT", "1514")))

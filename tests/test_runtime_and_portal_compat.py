@@ -50,7 +50,7 @@ def _wait_http_ready(url: str, timeout_sec: float = 8.0) -> None:
 
 class TestV020RuntimeAndPortalCompat(unittest.TestCase):
     def test_version_and_complete_36_module_registry(self) -> None:
-        self.assertEqual(__version__, "0.2.13")
+        self.assertEqual(__version__, "0.2.14")
         self.assertEqual(len(SERVE_REGISTRY), 2)
         self.assertEqual(len(RUN_REGISTRY), 32)
         self.assertEqual(len(LIB_REGISTRY), 2)
@@ -75,6 +75,17 @@ class TestV020RuntimeAndPortalCompat(unittest.TestCase):
             "bmc-redfish-metrics",
         ):
             self.assertEqual(cli_main(["run", mod_name, "--self-test"]), 0, f"run {mod_name} --self-test failed")
+        # Also verify real subprocess CLI path (os.execvpe in __main__) exits 0
+        repo_dir = str(Path(__file__).resolve().parent.parent)
+        env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": repo_dir}
+        proc = subprocess.run(
+            [sys.executable, "-m", "opl_cluster_ops", "run", "collect-storage", "--self-test"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def test_live_loopback_serve_archive_portal_and_alert_bridge(self) -> None:
         with tempfile.TemporaryDirectory(prefix="opl_v020_srv_") as td:

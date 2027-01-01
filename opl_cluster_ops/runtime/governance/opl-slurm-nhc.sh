@@ -512,13 +512,21 @@ check_health() {
         fi
       fi
     else
-      local nv_out=""
+      local nv_out="" nv_rc=0
       if [ -n "${OPL_NHC_SAMPLE_NVIDIA:-}" ]; then
         nv_out="${OPL_NHC_SAMPLE_NVIDIA}"
       elif command -v nvidia-smi >/dev/null 2>&1; then
-        nv_out="$(run_timed "${NHC_TIMEOUT}" nvidia-smi --query-gpu=index,ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits 2>/dev/null || true)"
+        nv_out="$(run_timed "${NHC_TIMEOUT}" nvidia-smi --query-gpu=index,ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits 2>&1)" || nv_rc=$?
       fi
-      if [ -z "${nv_out}" ]; then
+      if [ "${nv_rc}" -ne 0 ] || printf '%s\n' "${nv_out}" | grep -qiE 'Failed to initialize NVML|Driver/library version mismatch|Unable to determine the device handle'; then
+        if printf '%s\n' "${nv_out}" | grep -qiE 'Driver/library version mismatch|Failed to initialize NVML'; then
+          failures+=("nvml_driver_mismatch")
+        elif [ "${nv_rc}" -eq 124 ]; then
+          failures+=("nvidia_smi_timeout")
+        else
+          failures+=("nvidia_smi_error:${nv_rc}")
+        fi
+      elif [ -z "${nv_out}" ]; then
         failures+=("nvidia_smi_failed")
       else
         local act_gpus
@@ -614,6 +622,18 @@ EOF
   [ "${rc}" -ne 0 ]
   printf '%s' "${out}" | grep -q 'gpu_count:1/2'
   printf '%s' "${out}" | grep -q 'gpu_fatal_xid'
+
+  # Case 2c: NVML driver/library mismatch must report nvml_driver_mismatch, never gpu_count:2/N
+  local nvml_out nvml_rc=0
+  nvml_out="$(OPL_NHC_POOLS="${tmpd}/pool/pool1p ${tmpd}/pool/pool2p" \
+    OPL_NHC_SCRATCH="${tmpd}/scratch" \
+    OPL_NHC_SKIP_NET=1 \
+    OPL_NHC_GRES_CONF="${tmpd}/gres.conf" \
+    OPL_NHC_SAMPLE_NVIDIA=$'Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112' \
+    check_health)" || nvml_rc=$?
+  [ "${nvml_rc}" -ne 0 ]
+  printf '%s' "${nvml_out}" | grep -q 'nvml_driver_mismatch'
+  ! printf '%s' "${nvml_out}" | grep -q 'gpu_count:'
 
   # Case 2b: XID monotonic uptime watermark ack prevents infinite re-DRAIN, catches newer XIDs & resets after reboot
   OPL_NHC_SAMPLE_UPTIME=200.0 ack_current_xid_watermark >/dev/null

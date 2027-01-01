@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -84,7 +85,7 @@ def normalize_service_args(target: RuntimeTarget, args: List[str]) -> List[str]:
     return out
 
 
-def execute_runtime_target(kind: str, rest_argv: Sequence[str]) -> int:
+def execute_runtime_target(kind: str, rest_argv: Sequence[str], *, use_exec: bool = False) -> int:
     if not rest_argv or rest_argv[0] in ("-h", "--help", "--list"):
         _print_catalog_help(kind)
         return 0
@@ -113,11 +114,18 @@ def execute_runtime_target(kind: str, rest_argv: Sequence[str]) -> int:
         return 1
 
     if target.is_shell:
-        cmd = ["bash", str(script_path), *forwarded]
+        cmd = [shutil.which("bash") or "/bin/bash", str(script_path), *forwarded]
     else:
         cmd = [sys.executable, "-I", str(script_path), *forwarded]
 
     cwd = str(inst_root) if (inst_root and inst_root.is_dir()) else None
+    if use_exec and os.environ.get("OPL_CLUSTER_OPS_NO_EXEC", "").strip() != "1":
+        if cwd:
+            os.chdir(cwd)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execvpe(cmd[0], cmd, env)
+
     proc = subprocess.Popen(cmd, env=env, cwd=cwd)
 
     def _forward_sig(signum: int, _frame: object) -> None:

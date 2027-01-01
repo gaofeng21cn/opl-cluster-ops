@@ -696,9 +696,29 @@ def parse_ethtool_dom(iface, operstate, txt):
         "temp": temp,
     }
 
+def should_probe_optical_eeprom(ethtool_info):
+    if not ethtool_info:
+        return True
+    port_m = re.search(r"^\s*Port:\s*(.+?)\s*$", ethtool_info, re.M)
+    sup_m = re.search(r"^\s*Supported ports:\s*\[([^\]]*)\]", ethtool_info, re.M)
+    port_val = (port_m.group(1) if port_m else "").strip().lower()
+    sup_tokens = [tok.strip().lower() for tok in (sup_m.group(1) if sup_m else "").split() if tok.strip()]
+    optical_hints = ("fibre", "fiber", "da", "direct", "backplane", "sfp", "qsfp")
+    if any(h in port_val for h in optical_hints):
+        return True
+    if any(any(h in tok for h in optical_hints) for tok in sup_tokens):
+        return True
+    if port_val in ("twisted pair", "tp", "mii", "other", "none"):
+        return False
+    if sup_m is not None and (not sup_tokens or all(tok in ("tp", "mii", "aui", "bnc") for tok in sup_tokens)):
+        return False
+    return True
+
 items = []
 if sample:
     for entry in json.loads(sample):
+        if "ethtool_info" in entry and not should_probe_optical_eeprom(entry.get("ethtool_info", "")):
+            continue
         parsed = parse_ethtool_dom(entry["iface"], entry.get("operstate", "unknown"), entry.get("ethtool", ""))
         if parsed:
             items.append(parsed)
@@ -710,6 +730,18 @@ else:
         dev_path = f"/sys/class/net/{iface}/device"
         if not os.path.exists(dev_path):
             continue
+        try:
+            info_res = subprocess.run(
+                ["timeout", "2", "ethtool", iface],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                check=False,
+            )
+            if info_res.returncode == 0 and info_res.stdout and not should_probe_optical_eeprom(info_res.stdout):
+                continue
+        except OSError:
+            pass
         try:
             oper = open(f"/sys/class/net/{iface}/operstate", "r").read().strip()
         except Exception:
@@ -1434,11 +1466,15 @@ self_test() {
   grep -q '^opl_bond_slave_count{bond="bond0",mode="balance-alb"} 2$' "${tmpd}/opl_bond.prom"
   grep -q '^opl_bond_speed_mbps{bond="bond0",mode="balance-alb"} 20000$' "${tmpd}/opl_bond.prom"
 
-  OPL_HW_SAMPLE_OPTICS='[{"iface":"enp139s0f1np1","operstate":"up","ethtool":"\tVendor name : CEACENT\n\tVendor PN : AN8571\n\tLaser output power : 0.5680 mW / -2.46 dBm\n\tReceiver signal average optical power : 0.0822 mW / -10.85 dBm\n\tModule temperature : 28.86 degrees C / 83.95 degrees F\n"},{"iface":"ens5f0np0","operstate":"down","ethtool":"\tVendor name : HG GENUINE\n\tVendor PN : MTRA-3A90A-H3C\n\tLaser output power : 0.8145 mW / -0.89 dBm\n\tReceiver signal average optical power : 0.0000 mW / -inf dBm\n\tModule temperature : 33.73 degrees C / 92.71 degrees F\n"}]' collect_optics
+  OPL_HW_SAMPLE_OPTICS='[{"iface":"enp139s0f1np1","operstate":"up","ethtool":"\tVendor name : CEACENT\n\tVendor PN : AN8571\n\tLaser output power : 0.5680 mW / -2.46 dBm\n\tReceiver signal average optical power : 0.0822 mW / -10.85 dBm\n\tModule temperature : 28.86 degrees C / 83.95 degrees F\n"},{"iface":"ens5f0np0","operstate":"down","ethtool_info":"\tSupported ports: [ FIBRE ]\n\tPort: FIBRE\n","ethtool":"\tVendor name : HG GENUINE\n\tVendor PN : MTRA-3A90A-H3C\n\tLaser output power : 0.8145 mW / -0.89 dBm\n\tReceiver signal average optical power : 0.0000 mW / -inf dBm\n\tModule temperature : 33.73 degrees C / 92.71 degrees F\n"},{"iface":"eth-x722-0","operstate":"down","ethtool_info":"\tSupported ports: [  ]\n\tPort: Other\n","ethtool":"\tVendor name : SKIP\n\tVendor PN : X722\n\tLaser output power : 0.5000 mW / -3.00 dBm\n\tReceiver signal average optical power : 0.5000 mW / -3.00 dBm\n"},{"iface":"eth-rj45-0","operstate":"down","ethtool_info":"\tSupported ports: [ TP ]\n\tPort: Twisted Pair\n","ethtool":"\tVendor name : SKIP\n\tVendor PN : TP0\n\tLaser output power : 0.5000 mW / -3.00 dBm\n\tReceiver signal average optical power : 0.5000 mW / -3.00 dBm\n"}]' collect_optics
   grep -q '^opl_nic_optical_rx_dbm{iface="enp139s0f1np1",operstate="up",vendor="CEACENT",pn="AN8571"} -10.85$' "${tmpd}/opl_optics.prom"
   grep -q '^opl_nic_optical_tx_dbm{iface="enp139s0f1np1",operstate="up",vendor="CEACENT",pn="AN8571"} -2.46$' "${tmpd}/opl_optics.prom"
   grep -q '^opl_nic_optical_temp_celsius{iface="enp139s0f1np1",operstate="up",vendor="CEACENT",pn="AN8571"} 28.86$' "${tmpd}/opl_optics.prom"
   grep -q '^opl_nic_optical_rx_dbm{iface="ens5f0np0",operstate="down",vendor="HG GENUINE",pn="MTRA-3A90A-H3C"} -40.00$' "${tmpd}/opl_optics.prom"
+  if grep -qE 'iface="(eth-x722-0|eth-rj45-0)"' "${tmpd}/opl_optics.prom"; then
+    echo "Expected non-optical copper/other NICs to be skipped by ethtool pre-check" >&2
+    exit 1
+  fi
 
   # Verify collect_pro6000 parses hybrid vLLM (llmv1-n0) + Helios flare_* (llmv1-n1) metrics
   OPL_HW_SAMPLE_PRO6000='{"llmv1-n0":"vllm:num_requests_running 3\nvllm:num_requests_waiting 1\nvllm:kv_cache_usage_perc 0.425\nvllm:prefix_cache_queries_total 1000\nvllm:prefix_cache_hits_total 850\n","llmv1-n1":"flare_active_requests 2\nflare_pending_requests 0\nflare_kv_cache_usage_ratio 0.125\nflare_cache_lookup_tokens_total 80000000\nflare_cache_reused_tokens_total 78400000\n"}' collect_pro6000

@@ -863,6 +863,10 @@ def compute_optical_deltas(
             )
             continue
 
+        # Known acknowledged optical links awaiting cleaning/replacement do not emit noisy delta alerts.
+        if bool(lk.get("acknowledged")):
+            continue
+
         if rx_delta is not None and rx_delta <= -1.5:
             deltas.append(
                 {

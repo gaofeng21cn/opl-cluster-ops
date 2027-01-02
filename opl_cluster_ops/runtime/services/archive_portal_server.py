@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,8 +47,10 @@ _CATALOG_CACHE = {"mtime_ns": -1, "size": -1, "data": None}
 
 _BUNDLE_LOCK = threading.Lock()
 _BUNDLE_SIG = None
-_BUNDLE_CACHE = {}
+_BUNDLE_CACHE = OrderedDict()
 _BUNDLE_CACHE_MAX = 96
+
+_RO_TLS = threading.local()
 
 _POOL_SEARCH_ALIASES = dict(_DEFAULT_POOL_SEARCH_ALIASES)
 _COLD_QUERY_ALIASES = dict(_DEFAULT_COLD_QUERY_ALIASES)
@@ -300,9 +303,9 @@ reload_runtime_config()
 def _stat_sig(path):
     try:
         st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
-        return (-1, -1)
+        return (-1, -1, -1, -1)
 
 
 def _source_signature():
@@ -355,19 +358,21 @@ def _get_or_build_bundle(cache_key, builder_fn):
             _BUNDLE_CACHE.clear()
             _BUNDLE_SIG = sig
         cached = _BUNDLE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            _BUNDLE_CACHE.move_to_end(cache_key)
+            return cached
 
     raw_bytes = builder_fn()
     digest = hashlib.sha256(raw_bytes).hexdigest()[:20]
     etag = f'"{digest}"'
-    gz_bytes = gzip.compress(raw_bytes, compresslevel=6) if len(raw_bytes) >= 384 else None
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=1) if len(raw_bytes) >= 384 else None
     bundle = {"etag": etag, "raw_bytes": raw_bytes, "gzip_bytes": gz_bytes}
     with _BUNDLE_LOCK:
         if _BUNDLE_SIG == sig:
-            if len(_BUNDLE_CACHE) >= _BUNDLE_CACHE_MAX:
-                _BUNDLE_CACHE.clear()
             _BUNDLE_CACHE[cache_key] = bundle
+            _BUNDLE_CACHE.move_to_end(cache_key)
+            while len(_BUNDLE_CACHE) > _BUNDLE_CACHE_MAX:
+                _BUNDLE_CACHE.popitem(last=False)
     return bundle
 
 
@@ -379,11 +384,49 @@ def _normalize_cold_search_query(raw_q):
     return _COLD_QUERY_ALIASES.get(low, s)
 
 
+def _configure_ro_conn(conn):
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA mmap_size=268435456")
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA temp_store=MEMORY")
+    except sqlite3.DatabaseError:
+        pass
+    return conn
+
+
 def open_ro_db():
     uri = "file:{}?mode=ro&immutable=1".format(DB_PATH)
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
+    return _configure_ro_conn(conn)
+
+
+def _get_ro_db():
+    sig = (DB_PATH, _stat_sig(DB_PATH))
+    cached_sig = getattr(_RO_TLS, "sig", None)
+    cached_conn = getattr(_RO_TLS, "conn", None)
+    if cached_conn is not None and cached_sig == sig:
+        return cached_conn
+    if cached_conn is not None:
+        try:
+            cached_conn.close()
+        except Exception:
+            pass
+    conn = open_ro_db()
+    _RO_TLS.sig = sig
+    _RO_TLS.conn = conn
     return conn
+
+
+def _reset_ro_db():
+    cached_conn = getattr(_RO_TLS, "conn", None)
+    _RO_TLS.sig = None
+    _RO_TLS.conn = None
+    if cached_conn is not None:
+        try:
+            cached_conn.close()
+        except Exception:
+            pass
 
 
 def build_fts_query(raw_q):
@@ -404,40 +447,37 @@ def _table_exists(conn, name):
 def query_stats():
     if not os.path.isfile(DB_PATH):
         return {"ready": False, "error": "index database not yet built"}
-    conn = open_ro_db()
-    try:
-        meta = dict(conn.execute("SELECT k, v FROM index_meta").fetchall())
-        cats = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT category, COUNT(*) AS cnt, ROUND(SUM(CAST(size_gib AS REAL)), 1) AS total_gib "
-                "FROM archives GROUP BY category ORDER BY cnt DESC"
-            ).fetchall()
-        ]
-        total_dossier = int(meta.get("total_dossier", 0) or 0)
-        argo_flagship_count = int(meta.get("argo_flagship_count", 0) or 0)
-        argo_side_count = int(meta.get("argo_side_count", 0) or 0)
-        argo_hold_count = int(meta.get("argo_hold_count", argo_flagship_count) or argo_flagship_count)
-        if _table_exists(conn, "dossier"):
-            if total_dossier == 0:
-                total_dossier = conn.execute("SELECT COUNT(*) FROM dossier").fetchone()[0]
-            if argo_flagship_count == 0 and argo_side_count == 0:
-                argo_flagship_count = conn.execute("SELECT COUNT(*) FROM dossier WHERE argo_flag = 'ARGO-FLAGSHIP'").fetchone()[0]
-                argo_side_count = conn.execute("SELECT COUNT(*) FROM dossier WHERE argo_flag = 'ARGO-SIDE-PROJECT'").fetchone()[0]
-                argo_hold_count = argo_flagship_count
-        return {
-            "ready": True,
-            "last_built_at": meta.get("last_built_at", ""),
-            "total_archives": int(meta.get("total_archives", 0) or 0),
-            "total_dossier": total_dossier,
-            "argo_flagship_count": argo_flagship_count,
-            "argo_side_count": argo_side_count,
-            "argo_hold_count": argo_hold_count,
-            "total_indexed_files": int(meta.get("total_indexed_files", 0) or 0),
-            "categories": cats,
-        }
-    finally:
-        conn.close()
+    conn = _get_ro_db()
+    meta = dict(conn.execute("SELECT k, v FROM index_meta").fetchall())
+    cats = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT category, COUNT(*) AS cnt, ROUND(SUM(CAST(size_gib AS REAL)), 1) AS total_gib "
+            "FROM archives GROUP BY category ORDER BY cnt DESC"
+        ).fetchall()
+    ]
+    total_dossier = int(meta.get("total_dossier", 0) or 0)
+    argo_flagship_count = int(meta.get("argo_flagship_count", 0) or 0)
+    argo_side_count = int(meta.get("argo_side_count", 0) or 0)
+    argo_hold_count = int(meta.get("argo_hold_count", argo_flagship_count) or argo_flagship_count)
+    if _table_exists(conn, "dossier"):
+        if total_dossier == 0:
+            total_dossier = conn.execute("SELECT COUNT(*) FROM dossier").fetchone()[0]
+        if argo_flagship_count == 0 and argo_side_count == 0:
+            argo_flagship_count = conn.execute("SELECT COUNT(*) FROM dossier WHERE argo_flag = 'ARGO-FLAGSHIP'").fetchone()[0]
+            argo_side_count = conn.execute("SELECT COUNT(*) FROM dossier WHERE argo_flag = 'ARGO-SIDE-PROJECT'").fetchone()[0]
+            argo_hold_count = argo_flagship_count
+    return {
+        "ready": True,
+        "last_built_at": meta.get("last_built_at", ""),
+        "total_archives": int(meta.get("total_archives", 0) or 0),
+        "total_dossier": total_dossier,
+        "argo_flagship_count": argo_flagship_count,
+        "argo_side_count": argo_side_count,
+        "argo_hold_count": argo_hold_count,
+        "total_indexed_files": int(meta.get("total_indexed_files", 0) or 0),
+        "categories": cats,
+    }
 
 
 def _query_dossier_rows(conn, q="", argo="", cat="", aclass="", limit=150):
@@ -494,11 +534,8 @@ def _query_dossier_rows(conn, q="", argo="", cat="", aclass="", limit=150):
 def query_dossier(q="", argo="", aclass="", limit=150):
     if not os.path.isfile(DB_PATH):
         return {"items": [], "error": "index database not yet built"}
-    conn = open_ro_db()
-    try:
-        return {"items": _query_dossier_rows(conn, q=q, argo=argo, aclass=aclass, limit=limit)}
-    finally:
-        conn.close()
+    conn = _get_ro_db()
+    return {"items": _query_dossier_rows(conn, q=q, argo=argo, aclass=aclass, limit=limit)}
 
 
 def query_search(q, cat="", argo="", limit=50):
@@ -506,59 +543,56 @@ def query_search(q, cat="", argo="", limit=50):
         return {"archives": [], "dossier": [], "files": [], "error": "index not built"}
     limit = max(1, min(200, int(limit)))
     q_norm = _normalize_cold_search_query(q)
-    conn = open_ro_db()
-    try:
-        like_pat = "%{}%".format(q_norm)
-        sql_arch = (
-            "SELECT archive_id, sealed_date, category, project, source_host, source_path, "
-            "archive_host, archive_path, files_count, size_gib, verify_method, readonly_state, status, notes, is_restricted "
-            "FROM archives WHERE 1=1 "
-        )
-        params = []
-        if cat:
-            sql_arch += "AND category = ? "
-            params.append(cat)
-        if q_norm:
-            sql_arch += "AND (archive_id LIKE ? OR project LIKE ? OR source_host LIKE ? OR source_path LIKE ? OR archive_host LIKE ? OR archive_path LIKE ? OR notes LIKE ?) "
-            params.extend([like_pat] * 7)
-        if argo in ("ARGO", "ARGO-FLAGSHIP", "ARGO-SIDE-PROJECT"):
-            sql_arch += "AND (project LIKE '%argo%' OR notes LIKE '%ARGO%' OR source_path LIKE '%ARGO%') "
-        sql_arch += "ORDER BY sealed_date DESC, archive_id DESC LIMIT ?"
-        params.append(limit)
-        archives = [dict(r) for r in conn.execute(sql_arch, params).fetchall()]
+    conn = _get_ro_db()
+    like_pat = "%{}%".format(q_norm)
+    sql_arch = (
+        "SELECT archive_id, sealed_date, category, project, source_host, source_path, "
+        "archive_host, archive_path, files_count, size_gib, verify_method, readonly_state, status, notes, is_restricted "
+        "FROM archives WHERE 1=1 "
+    )
+    params = []
+    if cat:
+        sql_arch += "AND category = ? "
+        params.append(cat)
+    if q_norm:
+        sql_arch += "AND (archive_id LIKE ? OR project LIKE ? OR source_host LIKE ? OR source_path LIKE ? OR archive_host LIKE ? OR archive_path LIKE ? OR notes LIKE ?) "
+        params.extend([like_pat] * 7)
+    if argo in ("ARGO", "ARGO-FLAGSHIP", "ARGO-SIDE-PROJECT"):
+        sql_arch += "AND (project LIKE '%argo%' OR notes LIKE '%ARGO%' OR source_path LIKE '%ARGO%') "
+    sql_arch += "ORDER BY sealed_date DESC, archive_id DESC LIMIT ?"
+    params.append(limit)
+    archives = [dict(r) for r in conn.execute(sql_arch, params).fetchall()]
 
-        dossier_rows = _query_dossier_rows(conn, q=q_norm, argo=argo, cat=cat, limit=max(limit, 120))
+    dossier_rows = _query_dossier_rows(conn, q=q_norm, argo=argo, cat=cat, limit=max(limit, 120))
 
-        files = []
-        fts_q = build_fts_query(q)
-        if fts_q:
-            try:
-                rows = conn.execute(
-                    "SELECT archive_rel, shard_name, mtype, size_bytes, mtime_iso, rel_path "
-                    "FROM files_fts WHERE files_fts MATCH ? LIMIT ?",
-                    (fts_q, limit),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                rows = conn.execute(
-                    "SELECT archive_rel, shard_name, mtype, size_bytes, mtime_iso, rel_path "
-                    "FROM files_fts WHERE rel_path LIKE ? LIMIT ?",
-                    (like_pat, limit),
-                ).fetchall()
-            for r in rows:
-                item = dict(r)
-                sqsh_path = os.path.join(item["archive_rel"], item["shard_name"])
-                rel_p = item["rel_path"]
-                item["sqsh_path"] = sqsh_path
-                item["apptainer_cmd"] = 'apptainer exec --overlay "{}":ro {} ls -la "/{}"'.format(
-                    sqsh_path, DEFAULT_SIF, rel_p.lstrip("/")
-                )
-                item["unsquashfs_cmd"] = 'unsquashfs -d ./restored "{}" "{}"'.format(sqsh_path, rel_p)
-                item["sha256_cmd"] = 'sha256sum -c "{}.sha256"'.format(sqsh_path)
-                files.append(item)
+    files = []
+    fts_q = build_fts_query(q)
+    if fts_q:
+        try:
+            rows = conn.execute(
+                "SELECT archive_rel, shard_name, mtype, size_bytes, mtime_iso, rel_path "
+                "FROM files_fts WHERE files_fts MATCH ? LIMIT ?",
+                (fts_q, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                "SELECT archive_rel, shard_name, mtype, size_bytes, mtime_iso, rel_path "
+                "FROM files_fts WHERE rel_path LIKE ? LIMIT ?",
+                (like_pat, limit),
+            ).fetchall()
+        for r in rows:
+            item = dict(r)
+            sqsh_path = os.path.join(item["archive_rel"], item["shard_name"])
+            rel_p = item["rel_path"]
+            item["sqsh_path"] = sqsh_path
+            item["apptainer_cmd"] = 'apptainer exec --overlay "{}":ro {} ls -la "/{}"'.format(
+                sqsh_path, DEFAULT_SIF, rel_p.lstrip("/")
+            )
+            item["unsquashfs_cmd"] = 'unsquashfs -d ./restored "{}" "{}"'.format(sqsh_path, rel_p)
+            item["sha256_cmd"] = 'sha256sum -c "{}.sha256"'.format(sqsh_path)
+            files.append(item)
 
-        return {"archives": archives, "dossier": dossier_rows, "files": files}
-    finally:
-        conn.close()
+    return {"archives": archives, "dossier": dossier_rows, "files": files}
 
 
 def _empty_catalog():
@@ -2888,6 +2922,13 @@ class ReusableHTTPServer(ThreadingHTTPServer):
 
 class ArchiveHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def finish(self):
+        try:
+            _reset_ro_db()
+        finally:
+            super().finish()
 
     def log_message(self, format, *args):
         return
@@ -3223,6 +3264,31 @@ def run_self_test():
             _opl_cfg.clear_config_cache()
         reload_runtime_config()
         DB_PATH, CATALOG_JSON_PATH = orig_db, orig_cat
+
+        # Verify _stat_sig detects same-mtime, same-size inode replacement (e.g. cp -pf).
+        inode_p = os.path.join(td, "inode_probe.db")
+        inode_tmp = os.path.join(td, "inode_probe.db.tmp")
+        with open(inode_p, "wb") as fh:
+            fh.write(b"same-size-data")
+        st_orig = os.stat(inode_p)
+        sig_before = _stat_sig(inode_p)
+        with open(inode_tmp, "wb") as fh:
+            fh.write(b"same-size-data")
+        os.utime(inode_tmp, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+        os.replace(inode_tmp, inode_p)
+        sig_after = _stat_sig(inode_p)
+        assert sig_before != sig_after, f"_stat_sig missed inode replacement: {sig_before}"
+
+        # Verify keep-alive idle timeout and thread-local SQLite FD cleanup.
+        assert ArchiveHandler.timeout == 60
+        DB_PATH = db_p
+        try:
+            _conn_probe = _get_ro_db()
+            assert getattr(_RO_TLS, "conn", None) is _conn_probe
+            _reset_ro_db()
+            assert getattr(_RO_TLS, "conn", None) is None and getattr(_RO_TLS, "sig", None) is None
+        finally:
+            DB_PATH = orig_db
 
     print("PASS archive-portal server.py --self-test")
     return 0

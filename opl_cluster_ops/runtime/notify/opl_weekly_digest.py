@@ -1265,6 +1265,17 @@ if __EDGE_SSD__; then
     if [ ! -d /var/cache/opl-archive-index ] || [ "$_ac_dev" != "$_ssd_dev" ] || { ! mountpoint -q /var/cache/opl-archive-index 2>/dev/null && [[ "$_ac_rp" != /mnt/ssd/* ]]; }; then
       _essd_err="${_essd_err}archive_cache_not_on_mnt_ssd,"
     fi
+    _ap_rp=$(readlink -f /srv/archive-portal 2>/dev/null || echo "")
+    _ap_dev=$(stat -L -c '%d' /srv/archive-portal 2>/dev/null || echo "")
+    if [ ! -d /srv/archive-portal ] || [ "$_ap_dev" != "$_ssd_dev" ] || { ! mountpoint -q /srv/archive-portal 2>/dev/null && [[ "$_ap_rp" != /mnt/ssd/* ]]; }; then
+      _essd_err="${_essd_err}archive_portal_not_on_mnt_ssd,"
+    elif [ -f /var/cache/opl-archive-index/archive_index.pub.db ] && [ -f /srv/archive-portal/archive_index.db ]; then
+      _pub_di=$(stat -L -c '%d:%i' /var/cache/opl-archive-index/archive_index.pub.db 2>/dev/null || echo "")
+      _dst_di=$(stat -L -c '%d:%i' /srv/archive-portal/archive_index.db 2>/dev/null || echo "")
+      if [ -n "$_pub_di" ] && [ -n "$_dst_di" ] && [ "$_pub_di" != "$_dst_di" ]; then
+        _essd_err="${_essd_err}archive_index_not_hardlinked,"
+      fi
+    fi
   fi
   edge_ssd="${_essd_err%,}"
   [ -n "$edge_ssd" ] || edge_ssd="ok"
@@ -2783,6 +2794,10 @@ def self_test() -> int:
         "cluster: ctrl_git_head_skew(ctrl-01=b4065ee,ctrl-02=75bad22)"
     ]
     assert parse_drift_probe_output("edge-01", "RING=ok CATALOG_PERM=750:0:60020 ARCH_IDX=64 EDGE_SSD=ok EDGE_GUARD=ok NFS_WB_HANG=ok") == []
+    assert parse_drift_probe_output(
+        "edge-01",
+        "RING=ok EDGE_SSD=archive_portal_not_on_mnt_ssd,archive_index_not_hardlinked",
+    ) == ["edge-01: edge_ssd_offload_drift(archive_portal_not_on_mnt_ssd,archive_index_not_hardlinked)"]
     assert parse_drift_probe_output("edge-01", "RING=ok CATALOG_PERM=755:0:0 ARCH_IDX=0") == [
         "edge-01: catalog_rbac_perm_drift(755:0:0)",
         "edge-01: archive_index_empty(0)",

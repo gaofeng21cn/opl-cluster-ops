@@ -31,6 +31,7 @@ import pwd
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1054,6 +1055,56 @@ def _prom_escape(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
 
 
+def measure_rootfs_unlinked_open_bytes(
+    root_path: str = "/",
+    proc_root: Path = Path("/proc"),
+    max_fds_per_proc: int = 2048,
+    pids_override: Optional[Sequence[int]] = None,
+    stat_fn: Callable[[Any], os.stat_result] = os.stat,
+    readlink_fn: Callable[[Any], str] = os.readlink,
+) -> Tuple[int, int]:
+    """Count deduplicated bytes and files of deleted-but-open regular files on rootfs (dcache-prefiltered)."""
+    if not proc_root.is_dir():
+        return 0, 0
+    try:
+        root_dev = stat_fn(root_path).st_dev
+    except OSError:
+        return 0, 0
+
+    if pids_override is not None:
+        pid_dirs = [proc_root / str(int(p)) for p in pids_override]
+    else:
+        try:
+            pid_dirs = [e for e in proc_root.iterdir() if e.name.isdigit()]
+        except OSError:
+            return 0, 0
+
+    seen: Dict[Tuple[int, int], int] = {}
+    for pdir in pid_dirs:
+        fd_dir = pdir / "fd"
+        try:
+            entries = os.scandir(fd_dir)
+        except OSError:
+            continue
+        with entries:
+            for idx, entry in enumerate(entries):
+                if idx >= max_fds_per_proc:
+                    break
+                try:
+                    target = readlink_fn(entry.path)
+                except OSError:
+                    continue
+                if not target.endswith(" (deleted)"):
+                    continue
+                try:
+                    st = stat_fn(entry.path)
+                except OSError:
+                    continue
+                if st.st_dev == root_dev and st.st_nlink == 0 and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                    seen[(int(st.st_dev), int(st.st_ino))] = int(st.st_size)
+    return sum(seen.values()), len(seen)
+
+
 def render_prom_metrics(
     now_ts: int,
     throttled_users: int,
@@ -1064,6 +1115,8 @@ def render_prom_metrics(
     active_pool_scans: int = 0,
     nss_sssd_up: int = 1,
     sssd_recoveries_total: int = 0,
+    rootfs_unlinked_open_bytes: int = 0,
+    rootfs_unlinked_open_files: int = 0,
 ) -> str:
     lines = [
         "# HELP opl_edge_login_guard_timestamp_seconds Unix timestamp of last opl-edge-login-guard run.",
@@ -1090,6 +1143,12 @@ def render_prom_metrics(
         "# HELP opl_edge_login_guard_sssd_recoveries_total Cumulative automatic sssd.service restarts that restored NSS resolution.",
         "# TYPE opl_edge_login_guard_sssd_recoveries_total counter",
         f"opl_edge_login_guard_sssd_recoveries_total {int(sssd_recoveries_total)}",
+        "# HELP opl_edge_rootfs_unlinked_open_bytes Deduplicated bytes of deleted-but-open regular files on root filesystem.",
+        "# TYPE opl_edge_rootfs_unlinked_open_bytes gauge",
+        f"opl_edge_rootfs_unlinked_open_bytes {int(rootfs_unlinked_open_bytes)}",
+        "# HELP opl_edge_rootfs_unlinked_open_files Deduplicated count of deleted-but-open regular files on root filesystem.",
+        "# TYPE opl_edge_rootfs_unlinked_open_files gauge",
+        f"opl_edge_rootfs_unlinked_open_files {int(rootfs_unlinked_open_files)}",
         "# HELP opl_edge_user_slice_anon_bytes Anonymous memory bytes (excludes SFTP file cache) in user-<uid>.slice.",
         "# TYPE opl_edge_user_slice_anon_bytes gauge",
         "# HELP opl_edge_user_slice_memory_psi_full_avg60 Memory PSI full avg60 percent in user-<uid>.slice.",
@@ -1135,6 +1194,7 @@ def run_once(
     check_sssd_unit: bool = True,
     procs_override: Optional[Sequence[Dict[str, Any]]] = None,
     sssd_reprobe_delay_sec: float = 1.0,
+    rootfs_unlinked_probe: Optional[Callable[[], Tuple[int, int]]] = None,
 ) -> Dict[str, Any]:
     ts = int(time.time()) if now_ts is None else int(now_ts)
     state_path = state_dir / "state.json"
@@ -1397,6 +1457,10 @@ def run_once(
         state["orphan_scan_kills_total"] = orphan_scan_kills_total
         state["sssd_recoveries_total"] = sssd_recoveries_total
         save_state(state_path, state)
+        if rootfs_unlinked_probe is not None:
+            unlinked_bytes, unlinked_files = rootfs_unlinked_probe()
+        else:
+            unlinked_bytes, unlinked_files = measure_rootfs_unlinked_open_bytes()
         prom_text = render_prom_metrics(
             ts,
             throttled_count,
@@ -1407,14 +1471,22 @@ def run_once(
             active_pool_scans=active_pool_scans,
             nss_sssd_up=nss_up,
             sssd_recoveries_total=sssd_recoveries_total,
+            rootfs_unlinked_open_bytes=unlinked_bytes,
+            rootfs_unlinked_open_files=unlinked_files,
         )
         atomic_write_text(prom_out, prom_text, mode=0o644)
+    else:
+        unlinked_bytes, unlinked_files = (
+            rootfs_unlinked_probe() if rootfs_unlinked_probe is not None else (0, 0)
+        )
 
     return {
         "timestamp": ts,
         "dry_run": dry_run,
         "nss_sssd_up": nss_up,
         "sssd_recoveries_total": sssd_recoveries_total,
+        "rootfs_unlinked_open_bytes": unlinked_bytes,
+        "rootfs_unlinked_open_files": unlinked_files,
         "stuck_sshd_priv_total": stuck_sshd,
         "throttled_users": throttled_count,
         "kills_total": kills_total,
@@ -1653,7 +1725,63 @@ def run_self_test() -> int:
         assert sum3["nss_sssd_up"] == 0 and sssd_sim["restarts"] == 2 and sum3["sssd_recoveries_total"] == 1, sum3
         assert notified_events[-1] == "EdgeSssdRecoveryFailed", notified_events
 
-    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore, orphan/pool scan guard, SSSD/NSS auto-recovery & prom format verified.")
+        # 9) Rootfs deleted-but-open FD probe (dcache prefilter, inode dedup, cross-device exclusion & prom output)
+        fake_proc = tdir / "fake_proc"
+        (fake_proc / "100" / "fd").mkdir(parents=True)
+        for fname in ("3", "4", "5", "6"):
+            (fake_proc / "100" / "fd" / fname).write_text("", encoding="utf-8")
+        FakeStat = dataclasses.make_dataclass("FakeStat", [("st_dev", int), ("st_ino", int), ("st_nlink", int), ("st_mode", int), ("st_size", int)])
+        stat_calls: List[str] = []
+        rl_map = {
+            str(fake_proc / "100" / "fd" / "3"): "/pool/archive-01/sample.bin",
+            str(fake_proc / "100" / "fd" / "4"): "/data/index.db (deleted)",
+            str(fake_proc / "100" / "fd" / "5"): "/data/index.db (deleted)",
+            str(fake_proc / "100" / "fd" / "6"): "/mnt/ssd/other.db (deleted)",
+        }
+        st_map = {
+            "/": FakeStat(10, 1, 1, stat.S_IFDIR | 0o755, 4096),
+            str(fake_proc / "100" / "fd" / "4"): FakeStat(10, 999, 0, stat.S_IFREG | 0o444, 123456),
+            str(fake_proc / "100" / "fd" / "5"): FakeStat(10, 999, 0, stat.S_IFREG | 0o444, 123456),
+            str(fake_proc / "100" / "fd" / "6"): FakeStat(20, 888, 0, stat.S_IFREG | 0o444, 999999),
+        }
+
+        def _fake_readlink(p: Any) -> str:
+            return rl_map[str(p)]
+
+        def _fake_stat(p: Any) -> Any:
+            ps = str(p)
+            stat_calls.append(ps)
+            return st_map[ps]
+
+        ub, uc = measure_rootfs_unlinked_open_bytes(
+            root_path="/",
+            proc_root=fake_proc,
+            pids_override=[100],
+            stat_fn=_fake_stat,
+            readlink_fn=_fake_readlink,
+        )
+        assert (ub, uc) == (123456, 1), (ub, uc)
+        assert str(fake_proc / "100" / "fd" / "3") not in stat_calls, stat_calls
+        pm_txt = render_prom_metrics(1, 0, 0, 0, [], rootfs_unlinked_open_bytes=ub, rootfs_unlinked_open_files=uc)
+        assert "opl_edge_rootfs_unlinked_open_bytes 123456" in pm_txt
+        assert "opl_edge_rootfs_unlinked_open_files 1" in pm_txt
+
+        if Path("/proc/self/fd").is_dir():
+            lf = tdir / "unlinked_probe.bin"
+            lf.write_bytes(b"x" * 65536)
+            fh1 = open(lf, "rb")
+            fh2 = open(lf, "rb")
+            try:
+                os.unlink(lf)
+                rb, rc = measure_rootfs_unlinked_open_bytes(root_path=str(tdir), pids_override=[os.getpid()])
+                assert rb == 65536 and rc == 1, (rb, rc)
+            finally:
+                fh1.close()
+                fh2.close()
+            rb0, rc0 = measure_rootfs_unlinked_open_bytes(root_path=str(tdir), pids_override=[os.getpid()])
+            assert rb0 == 0 and rc0 == 0, (rb0, rc0)
+
+    print("PASS opl-edge-login-guard self-test: SFTP cache/IDE/OOD protection, admin exemption, 3m throttle / 10m kill / PSI fast-kill / 30m restore, orphan/pool scan guard, SSSD/NSS auto-recovery, unlinked-open-file probe & prom format verified.")
     return 0
 
 

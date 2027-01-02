@@ -239,12 +239,19 @@ def atomic_write_json(path: Path, obj: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     data = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
-    with tmp.open("w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def read_json_file(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
@@ -258,18 +265,21 @@ def read_json_file(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def append_event_jsonl(event: Dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
     log_path = DATA_DIR / "events.jsonl"
     line = json.dumps(event, ensure_ascii=False) + "\n"
-    with _FILE_LOCK:
-        if log_path.exists() and log_path.stat().st_size >= EVENTS_MAX_BYTES:
-            bak = log_path.with_name("events.jsonl.1")
-            if bak.exists():
-                bak.unlink()
-            log_path.rename(bak)
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with _FILE_LOCK:
+            if log_path.exists() and log_path.stat().st_size >= EVENTS_MAX_BYTES:
+                bak = log_path.with_name("events.jsonl.1")
+                if bak.exists():
+                    bak.unlink()
+                log_path.rename(bak)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+    except OSError as exc:
+        print(f"[alert-bridge] WARN: append_event_jsonl failed: {exc}", file=sys.stderr, flush=True)
 
 
 def read_recent_events(limit: int = 50) -> List[Dict[str, Any]]:
@@ -1308,8 +1318,11 @@ def dispatch_member_alerts(payload: Dict[str, Any], now_ts: Optional[int] = None
     alerts = payload.get("alerts") or []
     payload_status = str(payload.get("status") or "firing").lower()
 
-    # 无论邮件是否启用，先同步 SSH 登录横幅账本
-    update_active_member_notices(alerts, payload_status=payload_status, now_ts=ts)
+    # 无论邮件是否启用，先同步 SSH 登录横幅账本（磁盘异常时 fail-open 避免阻断主告警路径）
+    try:
+        update_active_member_notices(alerts, payload_status=payload_status, now_ts=ts)
+    except OSError as exc:
+        print(f"[alert-bridge] WARN: update_active_member_notices failed: {exc}", file=sys.stderr, flush=True)
 
     if not _env_truthy("USER_NOTIFY_ENABLED", default=True):
         return {"status": "disabled", "sent": 0, "skipped": 0, "details": []}
@@ -1398,7 +1411,10 @@ def dispatch_member_alerts(payload: Dict[str, Any], now_ts: Optional[int] = None
                 }
                 _prune_user_notify_state(entries, ts)
                 st_obj["schema_version"] = 1
-                atomic_write_json(state_path, st_obj)
+                try:
+                    atomic_write_json(state_path, st_obj)
+                except OSError as exc:
+                    print(f"[alert-bridge] WARN: persist user notify state failed: {exc}", file=sys.stderr, flush=True)
             details.append({
                 "member": member,
                 "email": email_addr,
@@ -1497,10 +1513,21 @@ def _resolve_digest_email_to(kind: str) -> List[str]:
         if spec:
             return _parse_addr_list(spec)
     elif kind == "drift":
-        spec = os.environ.get("DRIFT_EMAIL_TO", "").strip()
-        if spec:
-            return _parse_addr_list(spec)
+        # Drift digests have a dedicated opt-in recipient list; never silently inherit ADMIN_EMAIL_TO.
+        return _parse_addr_list(os.environ.get("DRIFT_EMAIL_TO", "").strip())
     return _parse_addr_list(os.environ.get("ADMIN_EMAIL_TO", "") or os.environ.get("SMTP_TO", ""))
+
+
+def _admin_email_min_severity() -> str:
+    raw = os.environ.get("ADMIN_EMAIL_MIN_SEVERITY", "").strip().lower()
+    return raw if raw in SEVERITY_ORDER else ""
+
+
+def _admin_email_allowed_for_severity(severity: str) -> bool:
+    min_sev = _admin_email_min_severity()
+    if not min_sev:
+        return True
+    return SEVERITY_ORDER.get(str(severity or "").strip().lower(), 0) >= SEVERITY_ORDER[min_sev]
 
 
 def dispatch_channels(
@@ -1579,16 +1606,22 @@ def dispatch_channels(
         results["ntfy"] = f"http_{st}:{msg[:80]}"
 
     # 5. 统一管理员邮件通道（Resend / Tencent SES / SMTP 自动选路）
+    admin_to: List[str] = []
     if email_to_override is not None:
         admin_to = email_to_override
     else:
-        admin_to = _parse_addr_list(os.environ.get("ADMIN_EMAIL_TO", "") or os.environ.get("SMTP_TO", ""))
+        raw_admin_to = _parse_addr_list(os.environ.get("ADMIN_EMAIL_TO", "") or os.environ.get("SMTP_TO", ""))
+        if raw_admin_to and not _admin_email_allowed_for_severity(severity):
+            results["email_filtered"] = f"below_min_severity:{severity}<{_admin_email_min_severity()}"
+        else:
+            admin_to = raw_admin_to
     if admin_to and configured_email_providers():
+        rendered_html = html_body or _markdown_to_simple_html(title, markdown_text, severity=severity)
         ok, prov, detail = send_email_best(
             to_addrs=admin_to,
             subject=title,
             text_body=markdown_text,
-            html_body=html_body,
+            html_body=rendered_html,
         )
         results[f"email_{prov}"] = "ok" if ok else f"err:{detail[:100]}"
 
@@ -1844,6 +1877,26 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         except (IndexError, ValueError):
             return False
 
+    def _is_trusted_cidr_client(self) -> bool:
+        raw_cidrs = os.environ.get("ALERT_BRIDGE_TRUSTED_CIDRS", "").strip()
+        if not raw_cidrs:
+            return False
+        try:
+            addr = ipaddress.ip_address(str(self.client_address[0]))
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+        except (IndexError, ValueError):
+            return False
+        for tok in re.split(r"[,;\s]+", raw_cidrs):
+            if not tok:
+                continue
+            try:
+                if addr in ipaddress.ip_network(tok, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+
     def _check_endpoint_auth(self) -> bool:
         expected_token = os.environ.get("ALERT_BRIDGE_AUTH_TOKEN", "").strip()
         if expected_token:
@@ -1853,7 +1906,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(401, {"error": "unauthorized"})
                 return False
             return True
-        if self._is_loopback_client():
+        if self._is_loopback_client() or self._is_trusted_cidr_client():
             return True
         self.send_json(403, {"error": "auth_token_required_for_non_loopback"})
         return False
@@ -1875,6 +1928,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 "watchdog_last_iso": wd.get("last_seen_iso"),
                 "syslog_queue_depth": _LOG_QUEUE.qsize(),
                 "email_providers_configured": configured_email_providers(),
+                "admin_email_recipients_count": len(_parse_addr_list(os.environ.get("ADMIN_EMAIL_TO", "") or os.environ.get("SMTP_TO", ""))),
+                "admin_email_min_severity": _admin_email_min_severity() or "all",
                 "user_notify_enabled": _env_truthy("USER_NOTIFY_ENABLED", default=True),
                 "weekly_digest_recipients_count": len(_resolve_digest_email_to("weekly")),
                 "member_directory_count": len(load_member_directory()),
@@ -1939,12 +1994,17 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                     fwd_status = f"http_{st}:{msg[:60]}"
                 else:
                     fwd_status = "throttled_ok"
-            atomic_write_json(DATA_DIR / "watchdog.json", {
-                "last_seen_epoch": now,
-                "last_seen_iso": now_iso,
-                "forward_status": fwd_status,
-            })
-            self.send_json(200, {"ok": True, "ts": now, "forward": fwd_status})
+            resp_wd: Dict[str, Any] = {"ok": True, "ts": now, "forward": fwd_status}
+            try:
+                atomic_write_json(DATA_DIR / "watchdog.json", {
+                    "last_seen_epoch": now,
+                    "last_seen_iso": now_iso,
+                    "forward_status": fwd_status,
+                })
+            except OSError as exc:
+                print(f"[alert-bridge] WARN: persist watchdog.json failed: {exc}", file=sys.stderr, flush=True)
+                resp_wd["persist_error"] = str(exc)[:120]
+            self.send_json(200, resp_wd)
             return
 
         if path == "/digest":
@@ -2293,6 +2353,44 @@ def self_test() -> int:
                     res_wk = dispatch_channels("weekly", "body", email_to_override=_resolve_digest_email_to("weekly"), html_body=d_html)
                     assert res_wk.get("email_resend") == "ok" and sent_calls[-1]["to"] == ["pi@example.org", "coadmin@example.org"]
 
+            # ADMIN_EMAIL_TO 开启且 ADMIN_EMAIL_MIN_SEVERITY=critical 时：drift 绝不回退刷屏、warning 过滤、critical 穿透并自动渲染 HTML
+            with mock.patch.dict(os.environ, {
+                "ADMIN_EMAIL_TO": "pi@example.org",
+                "ADMIN_EMAIL_MIN_SEVERITY": "critical",
+                "DRIFT_EMAIL_TO": "",
+                "SMTP_TO": "",
+                "FEISHU_WEBHOOK_URL": "",
+                "WECOM_WEBHOOK_URL": "",
+                "BARK_URL": "",
+                "NTFY_URL": "",
+            }, clear=False):
+                assert _resolve_digest_email_to("drift") == []
+                sent_before = len(sent_calls)
+                with mock.patch.object(sys.modules[__name__], "send_email_resend", side_effect=fake_resend):
+                    res_warn = dispatch_channels("[警告] 测试", "warning body", severity="warning")
+                    assert res_warn == {"email_filtered": "below_min_severity:warning<critical"}
+                    assert len(sent_calls) == sent_before
+                    res_crit = dispatch_channels("[严重告警] 测试", "### 故障\n- 根分区 95%", severity="critical")
+                    assert res_crit.get("email_resend") == "ok"
+                    assert len(sent_calls) == sent_before + 1
+                    assert sent_calls[-1]["to"] == ["pi@example.org"]
+                    assert "<h3 " in sent_calls[-1]["html"]
+                    res_resv = dispatch_channels("[已恢复] 测试", "已恢复", severity="critical")
+                    assert res_resv.get("email_resend") == "ok"
+                    assert len(sent_calls) == sent_before + 2
+
+            # ENOSPC/OSError 容错：atomic_write_json 异常清理 .tmp.*，append_event_jsonl fail-open 不抛异常
+            err_target = Path(td) / "disk_full.json"
+            with mock.patch("os.replace", side_effect=OSError(28, "No space left on device")):
+                try:
+                    atomic_write_json(err_target, {"k": "v"})
+                    raise AssertionError("expected OSError from atomic_write_json")
+                except OSError:
+                    pass
+            assert not list(Path(td).glob(".disk_full.json.tmp.*"))
+            with mock.patch.object(Path, "open", side_effect=OSError(28, "No space left on device")):
+                append_event_jsonl({"type": "enospc_probe"})
+
             # resolved 清除活跃横幅
             update_active_member_notices([{
                 "status": "resolved",
@@ -2360,20 +2458,29 @@ def self_test() -> int:
             _opl_cfg.clear_config_cache()
         reload_runtime_config()
     DATA_DIR = orig_dir
-    # 7. INV-S04-04 端点鉴权与默认回环绑定校验
-    def _probe_auth(ip: str, auth_header: str, token: str) -> Tuple[bool, List[Tuple[int, Any]]]:
+    # 7. INV-S04-04 端点鉴权、可选信任 CIDR 与默认回环绑定校验
+    def _probe_auth(ip: str, auth_header: str, token: str, trusted_cidrs: str = "") -> Tuple[bool, List[Tuple[int, Any]]]:
         handler = object.__new__(BridgeHandler)
         handler.client_address = (ip, 54321)
         handler.headers = {"Authorization": auth_header} if auth_header else {}
         captured: List[Tuple[int, Any]] = []
         handler.send_json = lambda code, obj: captured.append((code, obj))  # type: ignore[method-assign]
-        with mock.patch.dict(os.environ, {"ALERT_BRIDGE_AUTH_TOKEN": token}, clear=False):
+        with mock.patch.dict(os.environ, {
+            "ALERT_BRIDGE_AUTH_TOKEN": token,
+            "ALERT_BRIDGE_TRUSTED_CIDRS": trusted_cidrs,
+        }, clear=False):
             return handler._check_endpoint_auth(), captured
 
     assert _probe_auth("127.0.0.1", "", "") == (True, [])
     assert _probe_auth("::ffff:127.0.0.1", "", "") == (True, [])
     ok_lan, cap_lan = _probe_auth("198.51.100.10", "", "")
     assert not ok_lan and cap_lan[0][0] == 403
+    assert _probe_auth("192.0.2.4", "", "", "192.0.2.0/24") == (True, [])
+    assert _probe_auth("::ffff:192.0.2.4", "", "", "192.0.2.0/24") == (True, [])
+    ok_ext, cap_ext = _probe_auth("198.51.100.10", "", "", "192.0.2.0/24")
+    assert not ok_ext and cap_ext[0][0] == 403
+    ok_tok_cidr, cap_tok_cidr = _probe_auth("192.0.2.4", "", "secret-tok", "192.0.2.0/24")
+    assert not ok_tok_cidr and cap_tok_cidr[0][0] == 401
     ok_bad, cap_bad = _probe_auth("127.0.0.1", "Bearer wrong", "secret-tok")
     assert not ok_bad and cap_bad[0][0] == 401
     ok_miss, cap_miss = _probe_auth("198.51.100.10", "", "secret-tok")

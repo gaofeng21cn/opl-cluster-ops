@@ -67,6 +67,9 @@ DATA_DIR = Path(os.environ.get("ALERT_BRIDGE_DATA_DIR", "/data"))
 MEMBER_DIR_FILENAME = "member-directory.json"
 USER_STATE_FILENAME = "user-notify-state.json"
 ACTIVE_NOTICES_FILENAME = "active-member-notices.json"
+DIGEST_COOLDOWN_FILENAME = "digest-cooldown-state.json"
+DEFAULT_DIGEST_COOLDOWN_SEC = 86400
+DIGEST_COOLDOWN_MAX_ENTRIES = 200
 
 _VALID_MEMBER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 _VALID_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -1530,12 +1533,60 @@ def _admin_email_allowed_for_severity(severity: str) -> bool:
     return SEVERITY_ORDER.get(str(severity or "").strip().lower(), 0) >= SEVERITY_ORDER[min_sev]
 
 
+def _digest_source_key(payload: Dict[str, Any], title: str) -> str:
+    raw_src = str(payload.get("source") or "").strip().lower()
+    if raw_src:
+        return re.sub(r"[^a-z0-9._:-]+", "-", raw_src)[:80]
+    norm = re.sub(r"\d+", "#", str(title or "").strip().lower())
+    norm = re.sub(r"\s+", " ", norm)
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _should_send_digest_general(
+    entry: Optional[Dict[str, Any]],
+    severity: str,
+    now_ts: int,
+    cooldown_sec: int,
+) -> bool:
+    if cooldown_sec <= 0 or not isinstance(entry, dict):
+        return True
+    last_ts = int(entry.get("last_sent_epoch", 0) or 0)
+    last_sev = str(entry.get("last_severity") or "").lower()
+    if last_ts <= 0:
+        return True
+    # 严重等级升级（如 warning -> critical）允许穿透冷却期立即通知
+    if SEVERITY_ORDER.get(str(severity or "").lower(), 0) > SEVERITY_ORDER.get(last_sev, 0):
+        return True
+    return (now_ts - last_ts) >= cooldown_sec
+
+
+def _prune_digest_cooldown_state(entries: Dict[str, Any], now_ts: int) -> None:
+    stale = [
+        k for k, v in entries.items()
+        if not isinstance(v, dict) or (now_ts - int(v.get("last_sent_epoch", 0) or 0)) > USER_STATE_MAX_AGE_SEC
+    ]
+    for k in stale:
+        entries.pop(k, None)
+    if len(entries) > DIGEST_COOLDOWN_MAX_ENTRIES:
+        ordered = sorted(entries.items(), key=lambda kv: int((kv[1] or {}).get("last_sent_epoch", 0) or 0))
+        for k, _ in ordered[: len(entries) - DIGEST_COOLDOWN_MAX_ENTRIES]:
+            entries.pop(k, None)
+
+
+def _has_external_webhook_configured() -> bool:
+    return any(
+        os.environ.get(k, "").strip()
+        for k in ("FEISHU_WEBHOOK_URL", "WECOM_WEBHOOK_URL", "BARK_URL", "NTFY_URL")
+    )
+
+
 def dispatch_channels(
     title: str,
     markdown_text: str,
     severity: str = "warning",
     email_to_override: Optional[List[str]] = None,
     html_body: str = "",
+    enforce_min_severity: bool = False,
 ) -> Dict[str, str]:
     """向已配置的全部管理员通知渠道分发消息（未配置则跳过，单项失败不阻断其余渠道）。"""
     results: Dict[str, str] = {}
@@ -1608,7 +1659,10 @@ def dispatch_channels(
     # 5. 统一管理员邮件通道（Resend / Tencent SES / SMTP 自动选路）
     admin_to: List[str] = []
     if email_to_override is not None:
-        admin_to = email_to_override
+        if enforce_min_severity and email_to_override and not _admin_email_allowed_for_severity(severity):
+            results["email_filtered"] = f"below_min_severity:{severity}<{_admin_email_min_severity()}"
+        else:
+            admin_to = email_to_override
     else:
         raw_admin_to = _parse_addr_list(os.environ.get("ADMIN_EMAIL_TO", "") or os.environ.get("SMTP_TO", ""))
         if raw_admin_to and not _admin_email_allowed_for_severity(severity):
@@ -2013,16 +2067,56 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             sev = str(payload.get("severity") or "info").lower()
             kind = _infer_digest_kind(payload, title)
             email_to = _resolve_digest_email_to(kind)
+            enforce_min_sev = (kind == "general")
+            would_filter_email = bool(enforce_min_sev and email_to and not _admin_email_allowed_for_severity(sev))
+            source_key = _digest_source_key(payload, title)
+            cooldown_sec = _get_int_env("DIGEST_GENERAL_COOLDOWN_SEC", DEFAULT_DIGEST_COOLDOWN_SEC)
+            bypass_cd = bool(payload.get("bypass_cooldown", False))
             if payload.get("dry_run"):
                 self.send_json(200, {
                     "ok": True,
                     "dry_run": True,
                     "kind": kind,
+                    "source": source_key,
                     "title": title,
                     "email_to": email_to,
+                    "would_filter_email": would_filter_email,
+                    "cooldown_sec": cooldown_sec if enforce_min_sev else 0,
                     "providers_configured": configured_email_providers(),
                 })
                 return
+            now_ts = int(time.time())
+            would_deliver_email = bool(email_to and not would_filter_email and configured_email_providers())
+            would_deliver_any = would_deliver_email or _has_external_webhook_configured()
+            if enforce_min_sev and not bypass_cd and cooldown_sec > 0 and would_deliver_any:
+                cd_path = DATA_DIR / DIGEST_COOLDOWN_FILENAME
+                with _STATE_LOCK:
+                    cd_state = read_json_file(cd_path, {"schema_version": 1, "entries": {}})
+                    cd_entries = cd_state.get("entries")
+                    if not isinstance(cd_entries, dict):
+                        cd_entries = {}
+                    allow_digest = _should_send_digest_general(cd_entries.get(source_key), sev, now_ts, cooldown_sec)
+                if not allow_digest:
+                    skip_res = {"digest_cooldown_skipped": f"{source_key}:{cooldown_sec}s"}
+                    append_event_jsonl({
+                        "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "type": "digest",
+                        "kind": kind,
+                        "source": source_key,
+                        "title": title,
+                        "severity": sev,
+                        "email_to_count": len(email_to),
+                        "dispatch": skip_res,
+                    })
+                    self.send_json(200, {
+                        "ok": True,
+                        "kind": kind,
+                        "skipped": "digest_cooldown",
+                        "source": source_key,
+                        "cooldown_sec": cooldown_sec,
+                        "dispatch": skip_res,
+                    })
+                    return
             html_doc = _markdown_to_simple_html(title, md, severity=sev)
             dispatch_res = dispatch_channels(
                 title,
@@ -2030,11 +2124,38 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 severity=sev,
                 email_to_override=email_to,
                 html_body=html_doc,
+                enforce_min_severity=enforce_min_sev,
             )
+            if enforce_min_sev and cooldown_sec > 0:
+                delivered_ok = any(
+                    (k.startswith("email_") and v == "ok")
+                    or (k in ("feishu", "wecom", "bark", "ntfy") and v.startswith("http_2"))
+                    for k, v in dispatch_res.items()
+                )
+                if delivered_ok:
+                    cd_path = DATA_DIR / DIGEST_COOLDOWN_FILENAME
+                    try:
+                        with _STATE_LOCK:
+                            cd_state = read_json_file(cd_path, {"schema_version": 1, "entries": {}})
+                            cd_entries = cd_state.get("entries")
+                            if not isinstance(cd_entries, dict):
+                                cd_entries = {}
+                            cd_entries[source_key] = {
+                                "last_sent_epoch": now_ts,
+                                "last_severity": sev,
+                                "last_title": title[:120],
+                            }
+                            _prune_digest_cooldown_state(cd_entries, now_ts)
+                            cd_state["schema_version"] = 1
+                            cd_state["entries"] = cd_entries
+                            atomic_write_json(cd_path, cd_state)
+                    except OSError as exc:
+                        print(f"[alert-bridge] WARN: persist {DIGEST_COOLDOWN_FILENAME} failed: {exc}", file=sys.stderr, flush=True)
             append_event_jsonl({
                 "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "type": "digest",
                 "kind": kind,
+                "source": source_key,
                 "title": title,
                 "severity": sev,
                 "email_to_count": len(email_to),
@@ -2378,6 +2499,34 @@ def self_test() -> int:
                     res_resv = dispatch_channels("[已恢复] 测试", "已恢复", severity="critical")
                     assert res_resv.get("email_resend") == "ok"
                     assert len(sent_calls) == sent_before + 2
+                    # general /digest enforce_min_severity=True 必须拦截 warning、放行 critical
+                    res_dg_warn = dispatch_channels(
+                        "🔦 光模块巡检",
+                        "body",
+                        severity="warning",
+                        email_to_override=["pi@example.org"],
+                        enforce_min_severity=True,
+                    )
+                    assert res_dg_warn == {"email_filtered": "below_min_severity:warning<critical"}
+                    assert len(sent_calls) == sent_before + 2
+                    res_dg_crit = dispatch_channels(
+                        "💾 硬盘巡检",
+                        "body",
+                        severity="critical",
+                        email_to_override=["pi@example.org"],
+                        enforce_min_severity=True,
+                    )
+                    assert res_dg_crit.get("email_resend") == "ok"
+                    assert len(sent_calls) == sent_before + 3
+
+            # general /digest 冷却与升级穿透校验
+            cd_entry = {"last_sent_epoch": 1000, "last_severity": "warning"}
+            assert not _should_send_digest_general(cd_entry, "warning", 1000 + 3600, 86400)
+            assert _should_send_digest_general(cd_entry, "critical", 1000 + 60, 86400)
+            assert _should_send_digest_general(cd_entry, "warning", 1000 + 86400, 86400)
+            assert _should_send_digest_general(cd_entry, "warning", 1001, 0)
+            assert _digest_source_key({"source": "Acme-Disk-Fleet"}, "t") == "acme-disk-fleet"
+            assert _digest_source_key({}, "💾 硬盘 512->520") == _digest_source_key({}, "💾 硬盘 520->528")
 
             # ENOSPC/OSError 容错：atomic_write_json 异常清理 .tmp.*，append_event_jsonl fail-open 不抛异常
             err_target = Path(td) / "disk_full.json"

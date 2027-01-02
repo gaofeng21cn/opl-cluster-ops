@@ -1413,7 +1413,7 @@ def run_once(
                         notify_fn({
                             "username": username,
                             "alertname": "EdgeLoginComputeTerminated",
-                            "severity": "critical",
+                            "severity": "warning",
                             "bypass_cooldown": True,
                             "subject": f"[{BRAND_SHORT} 登录节点护栏] 已自动终止违规重计算进程",
                             "body_text": (

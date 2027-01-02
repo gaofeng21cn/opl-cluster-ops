@@ -1706,7 +1706,7 @@ def compute_baseline_deltas(
             key = f"{cnid}::{cd.get('serial') or cd.get('id') or cd.get('slot')}"
             old = prev_drives_map.get(key)
             if old is None:
-                if cd.get("verdict") in ("replace_now", "replace_preventive"):
+                if cd.get("verdict") in ("replace_now", "replace_preventive") and not cd.get("acknowledged"):
                     deltas.append(
                         {
                             "kind": "new_actionable_drive",
@@ -1733,6 +1733,10 @@ def compute_baseline_deltas(
                         "detail": f"健康等级恶化: {VERDICT_LABELS_ZH.get(old_v, old_v)} -> {VERDICT_LABELS_ZH.get(new_v, new_v)}",
                     }
                 )
+                continue
+
+            # Known acknowledged pending-RMA drives must not re-fire 5m emails on counter ticks.
+            if bool(cd.get("acknowledged")):
                 continue
 
             inc_parts: List[str] = []
@@ -1916,7 +1920,16 @@ def build_patrol_alert_markdown(snapshot: Dict[str, Any]) -> Tuple[str, str, str
     watch_cnt = int(s["watchCount"])
     deltas = snapshot.get("deltas") or []
 
-    severity = "critical" if now_cnt > 0 else ("warning" if (prev_cnt > 0 or deltas) else "info")
+    has_unacked_replace_now = any(
+        a.get("verdict") == "replace_now" and not a.get("acknowledged")
+        for a in (snapshot.get("actionQueue") or [])
+    )
+    has_replace_now_delta = any(d.get("verdict") == "replace_now" for d in deltas)
+    severity = (
+        "critical"
+        if (has_unacked_replace_now or has_replace_now_delta)
+        else ("warning" if (prev_cnt > 0 or deltas) else "info")
+    )
     title = (
         f"💾 集群硬盘健康巡检：立即更换 {now_cnt} 块 · 预防更换/补热备 {prev_cnt} 项"
         f"（共扫描 {s['nodesScanned']}/{s['nodesTotal']} 台主机 {s['drivesTotal']} 块物理盘）"
